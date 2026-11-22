@@ -1,0 +1,235 @@
+"""Configuration loading.
+
+The only module that reads files, environment variables and CLI options.
+Everything else receives validated values through :class:`AppConfig`.
+"""
+
+import fnmatch
+import json
+import os
+import re
+import sys
+from pathlib import Path
+from typing import Any, Literal, NoReturn
+
+import yaml
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
+
+#: Any yaml key matching this pattern is refused - secrets belong in the environment.
+SECRET_KEY_RE = re.compile(r"(?i)(password|secret|token|key)")
+
+#: Where the OpenCode CLI records the running server's url and password.
+SERVICE_JSON = Path.home() / ".local" / "state" / "opencode" / "service.json"
+
+
+def _fail(reason: str) -> NoReturn:
+    """Abort with the supervisor's config-error exit code."""
+    print(f"config error: {reason}", file=sys.stderr)
+    raise SystemExit(2)
+
+
+class ServerConfig(BaseModel):
+    """Where the sidecar listens and which URL it advertises."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    host: str = "127.0.0.1"
+    port: int = 8080
+    public_url: str | None = None
+
+
+class SessionsConfig(BaseModel):
+    """Where OpenCode runs the sessions.
+
+    ``cwd`` is empty until :func:`load_config` resolves it to an existing
+    absolute directory.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    cwd: str = ""
+
+
+class AgentsConfig(BaseModel):
+    """Which OpenCode agents are published."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    patterns: list[str] = Field(default_factory=lambda: ["*"])
+
+
+class PermissionsConfig(BaseModel):
+    """How tool permission requests are handled."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["passthrough", "deny"] = "passthrough"
+
+
+class CompatConfig(BaseModel):
+    """Protocol compatibility switches."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    v03: bool = True
+
+
+class OcConfig(BaseModel):
+    """The OpenCode upstream."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    url: str | None = None
+
+
+class Config(BaseModel):
+    """Non-secret configuration."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    server: ServerConfig = Field(default_factory=ServerConfig)
+    sessions: SessionsConfig = Field(default_factory=SessionsConfig)
+    agents: AgentsConfig = Field(default_factory=AgentsConfig)
+    permissions: PermissionsConfig = Field(default_factory=PermissionsConfig)
+    compat: CompatConfig = Field(default_factory=CompatConfig)
+    oc: OcConfig = Field(default_factory=OcConfig)
+
+
+class Secrets(BaseModel):
+    """Secrets, resolved from the environment or the CLI only."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    oc_password: SecretStr
+    api_keys: list[str] = Field(default_factory=list)
+
+
+class AppConfig(BaseModel):
+    """Everything the app needs to start."""
+
+    model_config = ConfigDict(extra="forbid", arbitrary_types_allowed=True)
+
+    config: Config
+    secrets: Secrets
+    root: bool = False
+
+
+def _check_no_secret_keys(node: Any, path: str = "") -> None:
+    """Refuse yaml keys that look like secrets, at every nesting level."""
+    if isinstance(node, dict):
+        for key, value in node.items():
+            key_path = f"{path}.{key}" if path else str(key)
+            if SECRET_KEY_RE.search(str(key)):
+                _fail(f"secret-looking key {key_path!r} in config file")
+            _check_no_secret_keys(value, key_path)
+    elif isinstance(node, list):
+        for index, value in enumerate(node):
+            _check_no_secret_keys(value, f"{path}[{index}]")
+
+
+def _parse_config_file(path: Path) -> dict[str, Any]:
+    """Read and sanity-check the yaml config file."""
+    try:
+        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except OSError as exc:
+        _fail(f"cannot read config file {path}: {exc}")
+    except yaml.YAMLError as exc:
+        _fail(f"invalid yaml in {path}: {exc}")
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        _fail(f"config file {path} must contain a mapping")
+    _check_no_secret_keys(raw)
+    return raw
+
+
+def _resolve_cwd(value: str) -> str:
+    """Resolve the session working directory to an existing absolute path."""
+    cwd = Path(value).expanduser().resolve()
+    if not cwd.is_dir():
+        _fail(f"sessions.cwd {value!r} is not an existing directory")
+    return str(cwd)
+
+
+def _resolve_oc_credentials(yaml_url: str | None) -> tuple[str, str]:
+    """Resolve the OpenCode url/password pair - explicit or discovered, never mixed."""
+    explicit_url = os.environ.get("OC_URL") or yaml_url or ""
+    explicit_password = os.environ.get("OPENCODE_PASSWORD") or ""
+    if bool(explicit_url) != bool(explicit_password):
+        _fail(
+            "OpenCode credentials must be given as a pair: set both OC_URL and "
+            "OPENCODE_PASSWORD (or neither, to use service.json discovery)"
+        )
+    if explicit_url and explicit_password:
+        return explicit_url, explicit_password
+
+    if not SERVICE_JSON.is_file():
+        _fail(
+            "no OpenCode credentials: set OC_URL and OPENCODE_PASSWORD, or start "
+            f"the OpenCode server so that {SERVICE_JSON} exists"
+        )
+    try:
+        discovered = json.loads(SERVICE_JSON.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        _fail(f"cannot read {SERVICE_JSON}: {exc}")
+    discovered_url = discovered.get("url") if isinstance(discovered, dict) else None
+    discovered_password = discovered.get("password") if isinstance(discovered, dict) else None
+    if not discovered_url or not discovered_password:
+        _fail(f"{SERVICE_JSON} does not contain both 'url' and 'password'")
+    return str(discovered_url), str(discovered_password)
+
+
+def _resolve_api_keys(cli_keys: list[str] | None) -> list[str]:
+    """Resolve the inbound bearer keys: CLI flags replace the env list entirely."""
+    if cli_keys is not None:
+        return [key.strip() for key in cli_keys if key.strip()]
+    raw = os.environ.get("A2A_API_KEYS", "")
+    return [key.strip() for key in raw.split(",") if key.strip()]
+
+
+def agent_matches(agent: dict[str, Any], patterns: list[str]) -> bool:
+    """Whether an OpenCode agent is published under the given glob patterns.
+
+    Patterns are matched case-sensitively against the agent id and name.
+    """
+    ident = str(agent.get("id", ""))
+    name = str(agent.get("name", ""))
+    return any(fnmatch.fnmatchcase(ident, pattern) or fnmatch.fnmatchcase(name, pattern) for pattern in patterns)
+
+
+def load_config(
+    config_path: Path | None,
+    *,
+    root: bool = False,
+    host: str | None = None,
+    port: int | None = None,
+    api_keys: list[str] | None = None,
+) -> AppConfig:
+    """Load, validate and merge the yaml file, the environment and the CLI."""
+    data: dict[str, Any] = _parse_config_file(Path(config_path)) if config_path else {}
+
+    raw_server = data.get("server") or {}
+    if not isinstance(raw_server, dict):
+        _fail("config section 'server' must be a mapping")
+    server = dict(raw_server)
+    if host is not None:
+        server["host"] = host
+    if port is not None:
+        server["port"] = port
+    data["server"] = server
+
+    try:
+        config = Config.model_validate(data)
+    except ValidationError as exc:
+        _fail(f"invalid config: {exc.errors()[0]['msg']} ({exc.errors()[0]['loc']})")
+
+    cwd = _resolve_cwd(config.sessions.cwd or str(Path.cwd()))
+    config.sessions.cwd = cwd
+    if not config.server.public_url:
+        config.server.public_url = f"http://{config.server.host}:{config.server.port}"
+
+    oc_url, oc_password = _resolve_oc_credentials(config.oc.url)
+    config.oc.url = oc_url
+
+    secrets = Secrets(oc_password=SecretStr(oc_password), api_keys=_resolve_api_keys(api_keys))
+    return AppConfig(config=config, secrets=secrets, root=root)

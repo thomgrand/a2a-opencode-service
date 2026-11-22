@@ -1,0 +1,11 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "openrouter/z-ai/glm-5.3-flash#low",
+  "agents": {
+    "a2a-demo": {
+      "description": "OpenCode A2A demo agent (e2e)",
+      "model": "openrouter/z-ai/glm-5.3-flash#low",
+      "permissions": [{ "action": "shell", "resource": "*", "effect": "ask" }]
+    }
+  }
+}
