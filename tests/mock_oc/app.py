@@ -11,11 +11,14 @@ import asyncio
 import base64
 import json
 import time
+from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlparse
+from urllib.request import url2pathname
 
 from fastapi import FastAPI, Query, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict
 
 from tests.wire_contract import (
     BARE_ROUTES,
@@ -38,7 +41,7 @@ class Step(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    events: list[dict[str, Any]] = Field(default_factory=list)
+    events: list[dict[str, Any]] = []
     wait: Literal["permission"] | None = None
 
 
@@ -47,7 +50,7 @@ class Turn(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    steps: list[Step] = Field(default_factory=list)
+    steps: list[Step] = []
     interrupt: bool = False
     prompt_error: dict[str, Any] | None = None
 
@@ -59,12 +62,20 @@ class Scenario(BaseModel):
 
     version: str = "2.3.0"
     password: str = "test-password"
-    agents: list[dict[str, Any]] = Field(default_factory=list)
+    agents: list[dict[str, Any]] = []
     default_agent: str | None = None
-    turns: list[Turn] = Field(default_factory=list)
+    #: How many ``/api/agent`` calls answer an empty list before the real one.
+    empty_agent_calls: int = 0
+    #: The agents served once the empty warm-up answers are used up.
+    agents_after_calls: list[dict[str, Any]] = []
+    models: list[dict[str, Any]] = []
+    default_model: dict[str, Any] | None = None
+    turns: list[Turn] = []
     session_idle: float | None = None
     #: Whether an idle event stream keeps sending comment heartbeats.
     heartbeats: bool = True
+    #: The error the interrupt route answers with, when set.
+    interrupt_error: dict[str, Any] | None = None
 
 
 DEFAULT_AGENT = {
@@ -164,6 +175,10 @@ class MockOcState:
         self.permission_events: dict[str, asyncio.Event] = {}
         #: How many event streams were opened so far.
         self.streams_opened = 0
+        #: How many ``/api/agent`` calls arrived so far.
+        self.agent_calls = 0
+        #: The directories the model routes were asked for.
+        self.model_requests: list[str] = []
         self._counter = 0
 
     # -- helpers -----------------------------------------------------------
@@ -220,6 +235,18 @@ def _substitute(value: Any, session_id: str, inbox_id: str) -> Any:
     return value
 
 
+def _read_attachment(file: dict[str, Any]) -> bytes | None:
+    """The bytes of a file attachment - OpenCode reads them server-side."""
+    uri = str(file.get("uri", ""))
+    if not uri.startswith("file://"):
+        return None
+    path = Path(url2pathname(urlparse(uri).path))
+    try:
+        return path.read_bytes()
+    except OSError:
+        return None
+
+
 class UnauthorizedError(Exception):
     """The request carried no valid Basic credentials."""
 
@@ -262,6 +289,7 @@ def create_mock_app(scenario: Scenario | None = None) -> FastAPI:
         state.interrupts.clear()
         state.inbox_cancels.clear()
         state.permission_requests.clear()
+        state.agent_calls = 0
         return {"ok": True}
 
     @app.post("/__control/close-streams")
@@ -290,8 +318,29 @@ def create_mock_app(scenario: Scenario | None = None) -> FastAPI:
         """The agent list for one directory."""
         check_auth(request)
         directory = request.query_params.get("location[directory]", "")
+        state.agent_calls += 1
+        agents: list[dict[str, Any]] = []
+        if state.agent_calls > state.scenario.empty_agent_calls:
+            # The warm-up answers are used up: serve the real list.
+            agents = state.scenario.agents_after_calls or state.scenario.agents
         # The agent route carries the location next to the enveloped agents.
-        return {"location": {"directory": directory}, **_success("agent", state.scenario.agents)}
+        return {"location": {"directory": directory}, **_success("agent", agents)}
+
+    @app.get("/api/model")
+    async def model_list(request: Request, location: str | None = None) -> dict[str, Any]:
+        """The model list for one directory."""
+        check_auth(request)
+        directory = request.query_params.get("location[directory]", "")
+        state.model_requests.append(directory)
+        return {"location": {"directory": directory}, "data": state.scenario.models}
+
+    @app.get("/api/model/default")
+    async def model_default(request: Request, location: str | None = None) -> dict[str, Any]:
+        """The default model for one directory."""
+        check_auth(request)
+        directory = request.query_params.get("location[directory]", "")
+        state.model_requests.append(directory)
+        return {"location": {"directory": directory}, "data": state.scenario.default_model}
 
     @app.get("/api/config")
     async def config(request: Request) -> list[dict[str, Any]]:
@@ -341,12 +390,16 @@ def create_mock_app(scenario: Scenario | None = None) -> FastAPI:
         """Accept a prompt and replay the scripted turn."""
         check_auth(request)
         turn = state.turn_for(len(state.prompts))
+        files = body.get("files") or []
         state.prompts.append(
             {
                 "session_id": session_id,
                 "text": body.get("text", ""),
                 "delivery": body.get("delivery"),
                 "metadata": body.get("metadata"),
+                "files": files,
+                # OpenCode reads the bytes of a file attachment server-side.
+                "file_contents": [_read_attachment(file) for file in files],
             }
         )
         if turn.prompt_error is not None:
@@ -369,10 +422,16 @@ def create_mock_app(scenario: Scenario | None = None) -> FastAPI:
         return _success("prompt", item)
 
     @app.post("/api/session/{session_id}/interrupt")
-    async def interrupt(request: Request, session_id: str) -> dict[str, Any]:
+    async def interrupt(request: Request, session_id: str) -> Any:
         """Interrupt a running turn."""
         check_auth(request)
         state.interrupts.append(session_id)
+        if state.scenario.interrupt_error is not None:
+            error = dict(state.scenario.interrupt_error)
+            status = int(error.pop("status", 500))
+            error.setdefault(ERROR_TAG_KEY, "InternalError")
+            error.setdefault(ERROR_MESSAGE_KEY, "mock failure")
+            return JSONResponse(error, status_code=status)
         turn = state.turn_for(len(state.prompts) - 1)
         return _success("interrupt", {"interrupted": turn.interrupt})
 

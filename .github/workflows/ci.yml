@@ -1,0 +1,58 @@
+name: ci
+
+on:
+  push: 
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - run: uv sync --all-groups
+      - run: uv run ruff check . && uv run ruff format --check . && uv run pyright
+      - run: uv run pytest
+
+  live-free:
+    needs: unit
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - run: uv sync --all-groups
+      - name: Install the latest OpenCode
+        run: |
+          curl -fsSL https://opencode.ai/v2/install | bash -s -- --no-modify-path
+          echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
+      - name: Free live drift-guard (no key, no model calls)
+        env:
+          OPENCODE_CONFIG: ${{ github.workspace }}/.github/ci/opencode-free.json
+          OC_PORT: "4096"
+        run: bash .github/ci/opencode-live.sh "live and not paid"
+
+  docs:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - run: uv sync --group docs
+      - run: uv run --no-sync zensical build

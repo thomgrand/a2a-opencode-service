@@ -1,0 +1,6 @@
+# The sidecar config of the demo image.
+#
+# The file parts are enabled here so the e2e suite can exercise them; the
+# library default is off.
+files:
+  enabled: true

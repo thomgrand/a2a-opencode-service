@@ -1,0 +1,125 @@
+name: opencode-latest
+
+on:
+  schedule:
+    - cron: "17 3 * * *"   # daily 03:17 UTC — avoid top-of-hour load
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Re-examine the current latest even if the marker already equals it (use after a fix or to retry a flaky paid turn)"
+        type: boolean
+        default: false
+
+concurrency:
+  group: opencode-latest
+  cancel-in-progress: true
+
+jobs:
+  check-version:
+    runs-on: ubuntu-latest
+    permissions: {}
+    outputs:
+      version: ${{ steps.fetch.outputs.version }}
+      changed: ${{ steps.compare.outputs.changed }}
+    steps:
+      - id: fetch
+        name: Read the latest stable OpenCode version
+        run: |
+          set -euo pipefail
+          V="$(curl -fsSL https://opencode.ai/update/api/latest/cli/npm | jq -r '.version')"
+          test -n "$V" && test "$V" != "null"
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+      - id: compare
+        name: Compare with the last-examined marker
+        env:
+          LAST: ${{ vars.LAST_TESTED_OC_VERSION }}
+          V: ${{ steps.fetch.outputs.version }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          if [ "$FORCE" != "true" ] && [ "$LAST" = "$V" ]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "OpenCode $V already examined — nothing to do (dispatch with force=true to re-test)."
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  unit:
+    needs: check-version
+    if: needs.check-version.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - run: uv sync --all-groups
+      - run: uv run ruff check . && uv run ruff format --check . && uv run pyright
+      - run: uv run pytest
+
+  live-free:
+    needs: [check-version, unit]
+    if: needs.check-version.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - run: uv sync --all-groups
+      - name: Install the latest OpenCode
+        run: |
+          curl -fsSL https://opencode.ai/v2/install | bash -s -- --no-modify-path
+          echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
+      - name: Free live drift-guard (no key, no model calls)
+        env:
+          OPENCODE_CONFIG: ${{ github.workspace }}/.github/ci/opencode-free.json
+          OC_PORT: "4096"
+        run: bash .github/ci/opencode-live.sh "live and not paid"
+
+  live-paid:
+    needs: [check-version, unit, live-free]
+    if: >-
+      needs.check-version.outputs.changed == 'true' &&
+      needs.check-version.result == 'success' &&
+      needs.unit.result == 'success' &&
+      needs.live-free.result == 'success' &&
+      github.repository == 'thomgrand/a2a-opencode' &&
+      github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - run: uv sync --all-groups
+      - name: Install the latest OpenCode
+        run: |
+          curl -fsSL https://opencode.ai/v2/install | bash -s -- --no-modify-path
+          echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
+      - name: Paid live turns (the only step that spends tokens)
+        env:
+          OPENCODE_CONFIG: ${{ github.workspace }}/.github/ci/opencode-paid.json
+          OC_PORT: "4096"
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+        run: bash .github/ci/opencode-live.sh "live and paid"
+
+  update-marker:
+    needs: [check-version, unit, live-free, live-paid]
+    if: >-
+      always() &&
+      !cancelled() &&
+      needs.check-version.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Advance the last-examined marker (green or red)
+        env:
+          GH_TOKEN: ${{ secrets.GH_VARIABLES_TOKEN }}
+          VERSION: ${{ needs.check-version.outputs.version }}
+        run: gh variable set LAST_TESTED_OC_VERSION --body "$VERSION" -R "$GITHUB_REPOSITORY"

@@ -52,7 +52,7 @@ export OC_URL="http://127.0.0.1:${OC_PORT}"
 # signal is forwarded to it; an exit that nobody asked for is logged and
 # reported as a failure, so a sidecar that dies on its own never looks like
 # a clean shutdown.
-python -m opencode_a2a --host 0.0.0.0 --port "${A2A_PORT}" &
+python -m a2a_opencode --config /etc/a2a-opencode/sidecar.yaml --host 0.0.0.0 --port "${A2A_PORT}" &
 SIDECAR_PID=$!
 STOPPING=0
 trap 'STOPPING=1; kill -TERM "${SIDECAR_PID}" 2>/dev/null || true' TERM INT

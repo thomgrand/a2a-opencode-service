@@ -10,8 +10,8 @@ from typing import Any
 
 import pytest
 
-from opencode_a2a.oc.client import OcClient
-from opencode_a2a.oc.eventbus import OcEventBus
+from a2a_opencode.oc.client import OcClient
+from a2a_opencode.oc.eventbus import OcEventBus
 from tests.conftest import Sidecar, make_sidecar, serve, wait_for
 from tests.mock_oc.app import Scenario, create_mock_app, hold_turn
 

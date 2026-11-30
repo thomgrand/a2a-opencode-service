@@ -1,12 +1,15 @@
 """The live drift-guard against a real OpenCode server.
 
 Marker ``live``: run it before every re-pin of the sidecar. It asserts the
-wire table of api-reference section 1 against a real OpenCode 2.3.x - the
-same table the mock OC pins. The static facts live in
+wire table of api-reference section 1 against a real OpenCode server (the
+latest stable) - the same table the mock OC pins. The static facts live in
 [tests/wire_contract.py](wire_contract.py), the single code source both test
 layers read.
 
     OC_URL=http://127.0.0.1:4096 OPENCODE_PASSWORD=... pytest -m live
+
+The two prompt-spending tests are marked ``paid``: the free selection is
+``-m "live and not paid"``, the prompt turns run with ``-m "live and paid"``.
 
 **OC upgrade runbook.** On a pin bump: start the new OpenCode, run
 ``pytest -m live`` against it and fix every drift it reports - in the
@@ -37,9 +40,10 @@ from tests.wire_contract import (
     EVENT_TYPES,
     INBOX_REQUIRED,
     INFO_REQUIRED,
-    OC_VERSION_PREFIX,
+    OC_VERSION_RE,
     REQUIRED_EVENT_NAMES,
     SESSION_REQUIRED,
+    SSE_ADDITIVE_EVENTS,
     SSE_ENVELOPE_KEYS,
     SSE_OPTIONAL_KEYS,
     SSE_REQUIRED_KEYS,
@@ -112,16 +116,25 @@ async def test_the_server_info_is_bare_and_pinned(live: LiveOc) -> None:
     assert response.status_code == 200
     body = response.json()
     assert "data" not in body, "the info payload must be bare"
-    assert body["version"].startswith(OC_VERSION_PREFIX), body["version"]
+    assert OC_VERSION_RE.match(body["version"]), body["version"]
     for key in INFO_REQUIRED:
         assert key in body, f"the info payload misses {key}"
 
 
 @pytest.mark.asyncio
 async def test_the_agent_list_is_enveloped_and_pinned(live: LiveOc) -> None:
-    response = await live.client.get("/api/agent", params={"location[directory]": str(Path.cwd())})
-    assert response.status_code == 200
-    body = response.json()
+    # A fresh server can answer an empty agent list right after startup and
+    # warms its built-ins in about a second - retry briefly, never sleep long.
+    deadline = time.monotonic() + 5.0
+    body: dict[str, Any] = {}
+    for _ in range(30):
+        response = await live.client.get("/api/agent", params={"location[directory]": str(Path.cwd())})
+        assert response.status_code == 200
+        body = response.json()
+        if body["data"] or time.monotonic() > deadline:
+            break
+        await asyncio.sleep(0.05)
+    assert body["data"], "the agent list stayed empty until the deadline"
     assert "location" in body
     assert "directory" in body["location"]
     assert isinstance(body["data"], list)
@@ -157,6 +170,7 @@ async def test_a_request_without_credentials_is_refused(live: LiveOc) -> None:
     assert response.status_code == 401
 
 
+@pytest.mark.paid
 @pytest.mark.asyncio
 async def test_a_prompt_returns_an_inbox_item(live: LiveOc) -> None:
     session = await live.create_session()
@@ -247,11 +261,14 @@ async def test_the_permission_list_is_enveloped(live: LiveOc) -> None:
     assert isinstance(body["data"], list)
 
 
+@pytest.mark.paid
 @pytest.mark.asyncio
 async def test_the_event_stream_carries_the_pinned_names(live: LiveOc) -> None:
     session = await live.create_session()
     events: list[dict[str, Any]] = []
-    idle = asyncio.Event()
+    terminal = asyncio.Event()
+    # A 2.4.x server may deliver only ``session.execution.succeeded`` for a turn.
+    TERMINAL_EVENTS = {"session.idle", "session.execution.succeeded"}
 
     async def _collect(response: httpx.Response) -> None:
         async for line in response.aiter_lines():
@@ -259,41 +276,46 @@ async def test_the_event_stream_carries_the_pinned_names(live: LiveOc) -> None:
                 continue
             event = json.loads(line[len("data:") :])
             events.append(event)
-            if event["type"] == "session.idle":
-                idle.set()
+            if event["type"] in TERMINAL_EVENTS:
+                terminal.set()
                 return
 
-    async with live.client.stream(
-        "GET",
-        "/api/event",
-        params={"types": sorted(EVENT_TYPES)},
-        timeout=httpx.Timeout(connect=10, read=None, write=10, pool=10),
-    ) as response:
-        assert response.status_code == 200
-        collector = asyncio.create_task(_collect(response))
+    stream_timeout = httpx.Timeout(connect=10, read=None, write=10, pool=10)
+    async with (
+        live.client.stream(
+            "GET",
+            "/api/event",
+            params={"types": sorted(EVENT_TYPES)},
+            timeout=stream_timeout,
+        ) as filtered,
+        live.client.stream("GET", "/api/event", timeout=stream_timeout) as unfiltered,
+    ):
+        assert filtered.status_code == 200
+        assert unfiltered.status_code == 200
+        collectors = [asyncio.create_task(_collect(filtered)), asyncio.create_task(_collect(unfiltered))]
         try:
-            # Give the server a moment to register the subscription.
+            # Give the server a moment to register the subscriptions.
             await asyncio.sleep(1)
             prompt = await live.client.post(
                 f"/api/session/{session['id']}/prompt",
                 json={"text": "ping", "delivery": "queue"},
             )
             assert prompt.status_code == 200
-            try:
-                await asyncio.wait_for(idle.wait(), timeout=TURN_TIMEOUT)
-            except asyncio.TimeoutError:
-                pass
+            # A turn without a terminal event is a drift, not something to swallow.
+            await asyncio.wait_for(terminal.wait(), timeout=TURN_TIMEOUT)
         finally:
-            collector.cancel()
+            for collector in collectors:
+                collector.cancel()
             await live.client.post(f"/api/session/{session['id']}/interrupt")
 
     assert events, "the event stream delivered nothing"
     assert events[0]["type"] == "server.connected"
+    allowed_types = set(EVENT_TYPES) | SSE_ADDITIVE_EVENTS | {"server.connected"}
     for event in events:
         for key in SSE_REQUIRED_KEYS:
             assert key in event, f"the envelope misses {key}: {event}"
         assert set(event) <= SSE_ENVELOPE_KEYS | SSE_OPTIONAL_KEYS, sorted(event)
-        assert event["type"] in set(EVENT_TYPES) | {"server.connected"}, event["type"]
+        assert event["type"] in allowed_types, event["type"]
     # The connect frame carries no timestamp - the other ones do.
     assert "created" not in events[0]
     seen = {event["type"] for event in events}

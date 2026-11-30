@@ -5,10 +5,14 @@ OpenCode prompts and OpenCode events into A2A task updates.
 """
 
 import asyncio
+import hashlib
 import logging
+import secrets
+import shutil
 import time
 from datetime import datetime, timezone
 from enum import Enum
+from pathlib import Path
 from typing import Any, Literal
 
 from a2a.helpers.proto_helpers import new_data_part, new_text_part
@@ -18,6 +22,7 @@ from a2a.server.events.event_queue import EventQueue
 from a2a.server.tasks.task_updater import TaskUpdater
 from a2a.types import (
     ContentTypeNotSupportedError,
+    InvalidParamsError,
     Message,
     Task,
     TaskNotFoundError,
@@ -41,6 +46,9 @@ TERMINAL_STATES = {
     TaskState.TASK_STATE_FAILED,
     TaskState.TASK_STATE_REJECTED,
 }
+
+#: The directory the persisted files live in, relative to the session cwd.
+FILES_DIR_NAME = ".a2a-files"
 
 #: The OpenCode decision values of a permission reply.
 OcDecision = Literal["once", "always", "reject"]
@@ -126,13 +134,19 @@ def _map_decision(value: Any) -> str | None:
 def _parts_and_decision(
     message: Message,
 ) -> tuple[str, tuple[str, str | None] | None]:
-    """Split a message into its text and its decision; reject other part types."""
+    """Split a message into its text and its decision; reject other part types.
+
+    A raw part carries a file, not text: the file intake reads it from the
+    message parts itself.
+    """
     text_parts: list[str] = []
     decision: tuple[str, str | None] | None = None
     for part in message.parts:
         which = part.WhichOneof("content")
         if which == "text":
             text_parts.append(part.text)
+            continue
+        if which == "raw":
             continue
         if which == "data":
             data = MessageToDict(part.data)
@@ -354,6 +368,7 @@ class OcAgentExecutor(AgentExecutor):
         )
         await updater.cancel()
         self.registry.set_state(task_id, TaskState.TASK_STATE_CANCELED)
+        self._cleanup_files(task_id)
 
     # -- turn implementations ----------------------------------------------
 
@@ -366,6 +381,7 @@ class OcAgentExecutor(AgentExecutor):
     ) -> None:
         """Publish a new task and send its first prompt."""
         message = context.message
+        files = self._persist_files(message, task_id)
         status = TaskStatus(state=TaskState.TASK_STATE_SUBMITTED)
         status.timestamp.FromDatetime(datetime.now(timezone.utc))
         await updater.event_queue.enqueue_event(
@@ -392,6 +408,7 @@ class OcAgentExecutor(AgentExecutor):
                     context.get_user_input(),
                     delivery="queue",
                     metadata={"a2a_task_id": task_id},
+                    files=files or None,
                 )
                 self.registry.set_inbox(task_id, str(item["id"]))
                 await self._consume(binding, queue, updater)
@@ -400,6 +417,8 @@ class OcAgentExecutor(AgentExecutor):
         except OcError as exc:
             logger.warning("OpenCode call failed: %s", exc)
             await _fail_turn(updater, str(exc))
+        finally:
+            self._cleanup_files(task_id)
 
     async def _resume_permission(
         self,
@@ -412,25 +431,29 @@ class OcAgentExecutor(AgentExecutor):
         self.registry.set_state(binding.task_id, TaskState.TASK_STATE_WORKING)
         await updater.start_work()
         try:
-            await self.oc.permission_reply(
-                binding.session_id,
-                str(binding.pending_permission),
-                decision,
-                note,
-            )
-        except OcError as exc:
-            logger.warning("OpenCode permission reply failed: %s", exc)
-            await _fail_turn(updater, str(exc))
-            return
-        self.registry.clear_permission(binding.task_id)
-        queue = self.bus.subscribe(binding.session_id)
-        try:
-            await self._consume(binding, queue, updater)
+            try:
+                await self.oc.permission_reply(
+                    binding.session_id,
+                    str(binding.pending_permission),
+                    decision,
+                    note,
+                )
+            except OcError as exc:
+                logger.warning("OpenCode permission reply failed: %s", exc)
+                await _fail_turn(updater, str(exc))
+                return
+            self.registry.clear_permission(binding.task_id)
+            queue = self.bus.subscribe(binding.session_id)
+            try:
+                await self._consume(binding, queue, updater)
+            finally:
+                self.bus.unsubscribe(binding.session_id, queue)
         finally:
-            self.bus.unsubscribe(binding.session_id, queue)
+            self._cleanup_files(binding.task_id)
 
     async def _continue_task(self, message: Message, updater: TaskUpdater, binding: TaskBinding) -> None:
         """Send another prompt to a known, non-terminal task."""
+        files = self._persist_files(message, binding.task_id)
         queue = self.bus.subscribe(binding.session_id)
         try:
             item = await self.oc.prompt(
@@ -438,6 +461,7 @@ class OcAgentExecutor(AgentExecutor):
                 _message_text(message),
                 delivery="queue",
                 metadata={"a2a_task_id": binding.task_id},
+                files=files or None,
             )
             self.registry.set_inbox(binding.task_id, str(item["id"]))
             await self._consume(binding, queue, updater)
@@ -446,6 +470,47 @@ class OcAgentExecutor(AgentExecutor):
             await _fail_turn(updater, str(exc))
         finally:
             self.bus.unsubscribe(binding.session_id, queue)
+            self._cleanup_files(binding.task_id)
+
+    # -- file intake --------------------------------------------------------
+
+    def _task_dir(self, task_id: str) -> Path:
+        """The directory the files of one task live in.
+
+        The client-controlled task id never becomes a path segment: the
+        directory is named after its hash.
+        """
+        base = Path(self.cfg.files.dir) if self.cfg.files.dir else Path(self.cfg.sessions.cwd) / FILES_DIR_NAME
+        digest = hashlib.sha256(task_id.encode("utf-8")).hexdigest()[:16]
+        return base / digest
+
+    def _persist_files(self, message: Message | None, task_id: str) -> list[dict[str, Any]]:
+        """Persist the raw parts of a message and describe them for OpenCode.
+
+        The file name is random - only the label of the attachment carries the
+        name the client sent.
+        """
+        attachments: list[dict[str, Any]] = []
+        for part in message.parts if message is not None else []:
+            if part.WhichOneof("content") != "raw":
+                continue
+            if not self.cfg.files.enabled:
+                raise ContentTypeNotSupportedError("file parts are disabled")
+            if not part.media_type:
+                raise ContentTypeNotSupportedError("a raw part needs a mediaType")
+            if len(part.raw) > self.cfg.files.max_bytes:
+                raise InvalidParamsError(f"the file exceeds {self.cfg.files.max_bytes} bytes")
+            directory = self._task_dir(task_id)
+            directory.mkdir(parents=True, exist_ok=True)
+            path = directory / secrets.token_hex(16)
+            path.write_bytes(part.raw)
+            name = Path(part.filename).name or "attachment"
+            attachments.append({"uri": path.as_uri(), "name": name})
+        return attachments
+
+    def _cleanup_files(self, task_id: str) -> None:
+        """Remove the persisted files of one task."""
+        shutil.rmtree(self._task_dir(task_id), ignore_errors=True)
 
     # -- event consumption -------------------------------------------------
 
@@ -458,6 +523,32 @@ class OcAgentExecutor(AgentExecutor):
         return None
 
     async def _consume(
+        self,
+        binding: TaskBinding,
+        queue: asyncio.Queue,
+        updater: TaskUpdater,
+    ) -> None:
+        """Consume session events until the turn ends.
+
+        A turn that runs longer than ``server.blocking_timeout_seconds`` is
+        interrupted and fails - a blocking request never hangs forever. A
+        timeout of 0 disables the deadline.
+        """
+        timeout = self.cfg.server.blocking_timeout_seconds
+        try:
+            async with asyncio.timeout(timeout if timeout > 0 else None):
+                await self._consume_events(binding, queue, updater)
+        except TimeoutError:
+            logger.warning("the turn of task %s timed out", binding.task_id)
+            try:
+                await self.oc.interrupt(binding.session_id)
+            except OcError as exc:
+                logger.warning("cannot interrupt the OpenCode session: %s", exc)
+            await _fail_turn(updater, "the turn timed out")
+            self.registry.set_state(binding.task_id, TaskState.TASK_STATE_FAILED)
+            self.registry.clear_active(binding.task_id)
+
+    async def _consume_events(
         self,
         binding: TaskBinding,
         queue: asyncio.Queue,

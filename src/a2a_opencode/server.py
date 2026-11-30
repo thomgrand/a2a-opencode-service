@@ -136,7 +136,7 @@ def build_app(
             await oc.aclose()
 
     app = FastAPI(
-        title="opencode-a2a-server",
+        title="a2a-opencode",
         version=cfg.config.server.public_url or "0.1.0",
         lifespan=lifespan,
     )

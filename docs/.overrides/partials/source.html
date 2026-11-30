@@ -1,0 +1,19 @@
+{#-
+  Theme override of partials/source.html: renders the repository button and,
+  when configured, a Ko-fi donation button next to it.
+  Set the link via [project.extra] kofi = "https://ko-fi.com/<user>".
+-#}
+<a href="{{ config.repo_url }}" title="{{ lang.t('source') }}" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    {% set icon = config.theme.icon.repo or "fontawesome/brands/git-alt" %}
+    {% include ".icons/" ~ icon ~ ".svg" %}
+  </div>
+  <div class="md-source__repository">
+    {{ config.repo_name }}
+  </div>
+</a>
+{% if config.extra.kofi %}
+<a href="{{ config.extra.kofi }}" title="Donate on Ko-fi" class="md-header__button md-icon md-header__button--kofi" target="_blank" rel="noopener">
+  {% include ".icons/simple/kofi.svg" %}
+</a>
+{% endif %}

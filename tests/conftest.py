@@ -15,19 +15,20 @@ import httpx
 import uvicorn
 from pydantic import SecretStr
 
-from opencode_a2a.__main__ import _prepare
-from opencode_a2a.config import (
+from a2a_opencode.__main__ import _prepare
+from a2a_opencode.config import (
     AgentsConfig,
     AppConfig,
     CompatConfig,
     Config,
+    FilesConfig,
     OcConfig,
     PermissionsConfig,
     Secrets,
     ServerConfig,
     SessionsConfig,
 )
-from opencode_a2a.server import build_app
+from a2a_opencode.server import build_app
 from tests.mock_oc.app import MockOcState, Scenario, create_mock_app
 
 #: How long a readiness poll may take before the test gives up.
@@ -120,9 +121,18 @@ class Sidecar:
 
 
 @contextlib.asynccontextmanager
-async def make_sidecar(scenario: Scenario | None = None, **cfg_kwargs) -> AsyncIterator[Sidecar]:
+async def make_sidecar(
+    scenario: Scenario | None = None,
+    *,
+    empty_agent_calls: int = 0,
+    agents_after_calls: list[dict[str, Any]] | None = None,
+    **cfg_kwargs: Any,
+) -> AsyncIterator[Sidecar]:
     """Start a mock OpenCode server and a sidecar in front of it."""
-    app = create_mock_app(scenario or Scenario())
+    scenario = (scenario or Scenario()).model_copy(
+        update={"empty_agent_calls": empty_agent_calls, "agents_after_calls": agents_after_calls or []}
+    )
+    app = create_mock_app(scenario)
     async with serve(app) as mock_url:
         async with httpx.AsyncClient(base_url=mock_url, timeout=10) as mock_client:
             mock = MockOc(url=mock_url, state=app.state.oc, client=mock_client)
@@ -142,16 +152,26 @@ def make_config(
     permissions_mode: Literal["passthrough", "deny"] = "passthrough",
     patterns: list[str] | None = None,
     cwd: Path | None = None,
+    files_enabled: bool = False,
+    files_dir: str = "",
+    files_max_bytes: int = 10485760,
+    blocking_timeout_seconds: float = 600.0,
 ) -> AppConfig:
     """Build the app config of a test sidecar."""
     return AppConfig(
         config=Config(
-            server=ServerConfig(host="127.0.0.1", port=8080, public_url="http://testserver"),
+            server=ServerConfig(
+                host="127.0.0.1",
+                port=8080,
+                public_url="http://testserver",
+                blocking_timeout_seconds=blocking_timeout_seconds,
+            ),
             sessions=SessionsConfig(cwd=str(cwd or Path.cwd())),
             agents=AgentsConfig(patterns=patterns or ["*"]),
             permissions=PermissionsConfig(mode=permissions_mode),
             compat=CompatConfig(v03=True),
             oc=OcConfig(url=oc_url),
+            files=FilesConfig(enabled=files_enabled, dir=files_dir, max_bytes=files_max_bytes),
         ),
         secrets=Secrets(oc_password=SecretStr(password), api_keys=api_keys or []),
         root=root,
@@ -161,5 +181,7 @@ def make_config(
 async def build_sidecar(cfg: AppConfig) -> Any:
     """Build the sidecar app the entrypoint would build."""
     # The mock OpenCode answers with a stable agent list - no settle wait.
-    cards, executors, bus, oc, root_card = await _prepare(cfg, agent_settle=0.02)
+    # The agent-list deadline is short: a test that publishes no agent at all
+    # must not wait for the production timeout.
+    cards, executors, bus, oc, root_card = await _prepare(cfg, agent_settle=0.02, agent_timeout=2.0)
     return build_app(cfg, cards, executors, bus, oc, root_card=root_card)

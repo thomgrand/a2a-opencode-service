@@ -5,6 +5,7 @@ model. ``scripts/e2e/run_e2e.py`` owns the container and runs this file
 against it.
 """
 
+import base64
 import json
 import os
 from typing import Any
@@ -29,11 +30,22 @@ CARD_URL = f"{BASE_URL}/a2a/{AGENT}/.well-known/agent-card.json"
 #: How long a turn may take against a real model.
 TURN_TIMEOUT = 180.0
 
+#: A 64x64 RGBA PNG of a filled circle - the model has to read it.
+CIRCLE_PNG_B64 = (
+    "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAAtElEQVR42u3awQ2EMAxFwV9L+u+RbSFAwmIzlijgzQnFzvHxCQAAAAAAAADgkRljTH"
+    "2tAGaj/4WRN0Y/iZEq8bsQUiV8F0Qqxq9ESNX4VQipHL8CIdXj7yKkQ/wdhHSJv4oAoFP8FYR0iz+LAABAw/gzCAAANI2fRQAAAAAAAAAAAADgVxgAAA8iAAB4FrcY"
+    "AWA5aj3uQMKJjCMpZ3IOJZ3KvgRj9ziXPz4+AAAAAAAAwIfnB0dcgpBjr6xwAAAAAElFTkSuQmCC"
+)
 
-def _message(text: str, *, task_id: str | None = None) -> dict[str, Any]:
+
+def _message(text: str, *, task_id: str | None = None, extra_parts: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    """A user message; ``extra_parts`` adds file parts next to the text."""
+    parts: list[dict[str, Any]] = [{"text": text}]
+    if extra_parts:
+        parts += extra_parts
     message: dict[str, Any] = {
         "role": "ROLE_USER",
-        "parts": [{"text": text}],
+        "parts": parts,
         "messageId": "msg-e2e-1",
     }
     if task_id:
@@ -51,6 +63,12 @@ async def _rpc(client: httpx.AsyncClient, method: str, params: dict[str, Any]) -
     body = response.json()
     assert "error" not in body, body
     return body["result"]
+
+
+def _reply_text(task: dict[str, Any]) -> str:
+    """The text of the agent message of a finished task."""
+    parts = (task["status"].get("message") or {}).get("parts") or []
+    return "\n".join(part.get("text", "") for part in parts)
 
 
 @pytest.fixture
@@ -74,8 +92,7 @@ async def test_a_blocking_send_completes_with_a_reply(client: httpx.AsyncClient)
     result = await _rpc(client, "SendMessage", {"message": _message("Answer with the word pong.")})
     task = result["task"]
     assert task["status"]["state"] == "TASK_STATE_COMPLETED"
-    parts = (task["status"].get("message") or {}).get("parts") or []
-    text = "\n".join(part.get("text", "") for part in parts)
+    text = _reply_text(task)
     assert text.strip(), "the completed task carries no reply text"
 
 
@@ -130,3 +147,56 @@ async def test_the_permission_journey_pauses_and_resumes(client: httpx.AsyncClie
         },
     )
     assert resumed["task"]["status"]["state"] == "TASK_STATE_COMPLETED"
+
+
+@pytest.mark.asyncio
+async def test_an_image_part_reaches_the_model(client: httpx.AsyncClient) -> None:
+    """The model reads an inline image part."""
+    raw = base64.b64decode(CIRCLE_PNG_B64)
+    assert raw[:8] == b"\x89PNG\r\n\x1a\n", "the circle PNG literal is corrupt"
+    result = await _rpc(
+        client,
+        "SendMessage",
+        {
+            "message": _message(
+                "What simple geometric shape is shown in the attached image? Answer with a single word.",
+                extra_parts=[
+                    {
+                        "raw": CIRCLE_PNG_B64,
+                        "mediaType": "image/png",
+                        "filename": "circle.png",
+                    }
+                ],
+            )
+        },
+    )
+    task = result["task"]
+    assert task["status"]["state"] == "TASK_STATE_COMPLETED"
+    reply = _reply_text(task)
+    assert "circle" in reply.lower(), reply
+
+
+@pytest.mark.asyncio
+async def test_a_text_file_part_reaches_the_model(client: httpx.AsyncClient) -> None:
+    """The model reads an inline text file part."""
+    payload = base64.b64encode(b"BANANA").decode("ascii")
+    result = await _rpc(
+        client,
+        "SendMessage",
+        {
+            "message": _message(
+                "What single word is in the attached text file? Answer with that word only.",
+                extra_parts=[
+                    {
+                        "raw": payload,
+                        "mediaType": "text/plain",
+                        "filename": "word.txt",
+                    }
+                ],
+            )
+        },
+    )
+    task = result["task"]
+    assert task["status"]["state"] == "TASK_STATE_COMPLETED"
+    reply = _reply_text(task)
+    assert "banana" in reply.lower(), reply

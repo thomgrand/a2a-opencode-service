@@ -16,7 +16,7 @@ import typer
 import uvicorn
 from a2a.types import AgentCard
 
-from .cards import build_card
+from .cards import FALLBACK_MODES, build_card, resolve_modes
 from .config import AppConfig, agent_matches, load_config
 from .executor import OcAgentExecutor
 from .oc.client import OcClient, OcError
@@ -24,11 +24,15 @@ from .oc.eventbus import OcEventBus
 from .registry import TaskRegistry
 from .server import build_app
 
-logger = logging.getLogger("opencode_a2a")
+logger = logging.getLogger("a2a_opencode")
 
-#: The OpenCode versions this sidecar is written against.
+#: The oldest OpenCode this sidecar supports.
 MIN_OC_VERSION = (2, 3, 0)
-MAX_OC_VERSION = (2, 4, 0)
+
+#: The newest OpenCode this build vouches for - the maintainer-owned
+#: compatibility baseline. The CI-only ``LAST_TESTED_OC_VERSION`` marker is a
+#: separate dedup flag and never decides what this sidecar accepts.
+SUPPORTED_OC_VERSION = (2, 4, 2)
 
 #: The version string of an OpenCode build, e.g. ``2.3.0`` or ``2.3.0-beta``.
 VERSION_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)")
@@ -53,11 +57,17 @@ def _check_version(version: str) -> None:
     parsed = _parse_version(version)
     if parsed is None:
         _fail(f"cannot parse the OpenCode version {version!r}")
-    if not (MIN_OC_VERSION <= parsed < MAX_OC_VERSION):
+    if parsed < MIN_OC_VERSION:
         _fail(
             f"OpenCode {version} is not supported - this sidecar needs "
-            f">={MIN_OC_VERSION[0]}.{MIN_OC_VERSION[1]}.{MIN_OC_VERSION[2]}, "
-            f"<{MAX_OC_VERSION[0]}.{MAX_OC_VERSION[1]}.{MAX_OC_VERSION[2]}"
+            f">={MIN_OC_VERSION[0]}.{MIN_OC_VERSION[1]}.{MIN_OC_VERSION[2]}"
+        )
+    if parsed > SUPPORTED_OC_VERSION:
+        logger.warning(
+            "OpenCode %s is newer than the supported baseline %s - CI tests the latest, "
+            "but the maintainers have not moved the baseline; the sidecar proceeds anyway",
+            version,
+            ".".join(str(part) for part in SUPPORTED_OC_VERSION),
         )
 
 
@@ -116,7 +126,9 @@ async def _agent_list(
     while True:
         agents = await oc.agent_list(directory)
         keys = [(str(agent.get("id", "")), str(agent.get("mode", "")), agent.get("hidden")) for agent in agents]
-        if keys == previous:
+        # An empty list that merely stabilized is not an answer: OpenCode
+        # warms its agents up asynchronously and may answer `data: []` twice.
+        if agents and keys == previous:
             return agents
         previous = keys
         if time.monotonic() > deadline:
@@ -129,6 +141,7 @@ async def _prepare(
     cfg: AppConfig,
     *,
     agent_settle: float = 1.0,
+    agent_timeout: float = 30.0,
 ) -> tuple[dict[str, AgentCard], dict[str, OcAgentExecutor], OcEventBus, OcClient, AgentCard | None]:
     """Probe OpenCode, publish the agents and wire the components."""
     oc = OcClient(cfg.config.oc.url or "", cfg.secrets.oc_password.get_secret_value())
@@ -139,13 +152,14 @@ async def _prepare(
     version = str(info.get("version", ""))
     _check_version(version)
 
-    agents = await _agent_list(oc, cfg.config.sessions.cwd, settle=agent_settle)
+    agents = await _agent_list(oc, cfg.config.sessions.cwd, settle=agent_settle, timeout=agent_timeout)
     selected = _select_agents(agents, cfg.config.agents.patterns)
     if not selected:
         logger.warning("no OpenCode agent matched - serving an empty index")
 
     public_url = cfg.config.server.public_url or ""
     auth_enabled = bool(cfg.secrets.api_keys)
+    modes = await resolve_modes(oc, selected, cfg.config.sessions.cwd)
     cards: dict[str, AgentCard] = {}
     executors: dict[str, OcAgentExecutor] = {}
     bus = OcEventBus(oc)
@@ -155,6 +169,7 @@ async def _prepare(
             continue
         # In the root layout the single agent is mounted at the root itself.
         agent_path = "" if cfg.root else f"/a2a/{agent_id}"
+        input_modes, output_modes = modes.get(agent_id, (list(FALLBACK_MODES), list(FALLBACK_MODES)))
         cards[agent_id] = build_card(
             agent,
             public_url=public_url,
@@ -162,6 +177,8 @@ async def _prepare(
             auth_enabled=auth_enabled,
             v03_compat=cfg.config.compat.v03,
             server_version=version,
+            input_modes=input_modes,
+            output_modes=output_modes,
         )
         executors[agent_id] = OcAgentExecutor(agent_id, oc, bus, TaskRegistry(), cfg.config)
         bus.register_reconciler(executors[agent_id].reconcile)
@@ -183,7 +200,7 @@ def serve(
     host: str | None = typer.Option(None, "--host", help="Override the listen host."),
     port: int | None = typer.Option(None, "--port", help="Override the listen port."),
     api_key: list[str] | None = typer.Option(
-        None, "--api-key", help="Inbound bearer key (repeatable; replaces the env list)."
+        None, "--api-key", help="Inbound bearer key (repeatable, replaces the env list)."
     ),
 ) -> None:
     """Serve the OpenCode agents over the A2A protocol."""
@@ -195,17 +212,23 @@ def serve(
     asyncio.run(_serve(cfg))
 
 
-async def _serve(cfg: AppConfig) -> None:
-    """Probe OpenCode, build the app and serve it - in one event loop."""
-    cards, executors, bus, oc, root_card = await _prepare(cfg)
-    application = build_app(cfg, cards, executors, bus, oc, root_card=root_card)
-    server_config = uvicorn.Config(
+def server_config(cfg: AppConfig, application: Any) -> uvicorn.Config:
+    """The uvicorn configuration of the sidecar - with the optional TLS pair."""
+    return uvicorn.Config(
         application,
         host=cfg.config.server.host,
         port=cfg.config.server.port,
         log_level="info",
+        ssl_certfile=cfg.tls_certfile,
+        ssl_keyfile=cfg.tls_keyfile,
     )
-    await uvicorn.Server(server_config).serve()
+
+
+async def _serve(cfg: AppConfig) -> None:
+    """Probe OpenCode, build the app and serve it - in one event loop."""
+    cards, executors, bus, oc, root_card = await _prepare(cfg)
+    application = build_app(cfg, cards, executors, bus, oc, root_card=root_card)
+    await uvicorn.Server(server_config(cfg, application)).serve()
 
 
 def main() -> None:

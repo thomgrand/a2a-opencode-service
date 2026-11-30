@@ -1,0 +1,36 @@
+# The core knobs - every other key is optional and stays commented out.
+# The schema table in the docs says what the keys mean.
+
+# Where the sidecar listens.
+server:
+  host: 127.0.0.1
+  port: 8080
+  # public_url:
+  # blocking_timeout_seconds:
+
+# Where OpenCode runs the sessions.
+sessions:
+  cwd: ""
+
+# Which OpenCode agents are published.
+agents:
+  patterns:
+    - "*"
+
+# How tool permission requests are handled.
+permissions:
+  mode: passthrough
+
+# Protocol compatibility switches.
+compat:
+  v03: true
+
+# The OpenCode upstream.
+# oc:
+#   url:
+
+# The inline file parts the sidecar accepts.
+# files:
+#   enabled:
+#   max_bytes:
+#   dir:

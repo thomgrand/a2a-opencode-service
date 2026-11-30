@@ -1,0 +1,51 @@
+[project]
+site_name = "a2a-opencode"
+site_description = "An A2A sidecar for OpenCode V2"
+repo_url = "https://github.com/thomgrand/a2a-opencode"
+docs_dir = "docs"
+site_dir = "site"
+strict = true
+extra_css = ["stylesheets/kofi.css"]
+
+nav = [
+  { "Home" = "index.md" },
+  { "Configuration" = "configuration.md" },
+  { "TLS" = "tls.md" },
+  { "Reference" = "reference.md" },
+]
+
+[project.theme]
+features = ["navigation.tabs", "navigation.sections", "content.code.copy"]
+# The theme overrides live in the docs folder, not in the repository root. The
+# leading dot keeps them out of the published site.
+custom_dir = "docs/.overrides"
+
+# The Ko-fi button of the top bar, next to the repository button.
+[project.extra]
+kofi = "https://ko-fi.com/tomgee"
+
+# The color schemes of the top bar. The button cycles through them: the first
+# entry is the light one, the last one follows the system.
+[[project.theme.palette]]
+media = "(prefers-color-scheme: light)"
+scheme = "default"
+toggle.icon = "lucide/sun"
+toggle.name = "Switch to dark mode"
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme: dark)"
+scheme = "slate"
+toggle.icon = "lucide/moon"
+toggle.name = "Switch to system preference"
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme)"
+scheme = "default"
+toggle.icon = "lucide/sun-moon"
+toggle.name = "Switch to light mode"
+
+[project.markdown_extensions]
+pymdownx.snippets = { check_paths = true }
+
+[project.markdown_extensions.zensical.extensions.macros]
+module_name = "scripts/docs_macros"

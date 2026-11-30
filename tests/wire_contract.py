@@ -5,6 +5,8 @@ asserts: an OpenCode upgrade edits this module (and api-reference section 1)
 instead of two test files. Constants only - no IO, no runtime calls.
 """
 
+import re
+
 #: The event types the sidecar subscribes to (api-reference section 1).
 EVENT_TYPES: tuple[str, ...] = (
     "session.inbox.delivered",
@@ -70,14 +72,34 @@ ERROR_MESSAGE_KEY: str = "message"
 #: The keys of a V2Event envelope - ``created``, ``location`` and ``durable`` are optional.
 SSE_ENVELOPE_KEYS: frozenset[str] = frozenset({"id", "created", "type", "data"})
 
-#: The optional keys of a V2Event envelope.
-SSE_OPTIONAL_KEYS: frozenset[str] = frozenset({"created", "location", "durable"})
+#: The optional keys of a V2Event envelope (``metadata`` is an additive 2.4.2 key).
+SSE_OPTIONAL_KEYS: frozenset[str] = frozenset({"created", "location", "durable", "metadata"})
 
 #: The keys every V2Event envelope carries (``server.connected`` has no ``created``).
 SSE_REQUIRED_KEYS: frozenset[str] = frozenset({"id", "type", "data"})
 
-#: The OpenCode version prefix the sidecar is written against.
-OC_VERSION_PREFIX: str = "2.3."
+#: Additive event names observed on the unfiltered stream - new, not replacing.
+SSE_ADDITIVE_EVENTS: frozenset[str] = frozenset(
+    {
+        "session.inbox.enqueued",
+        "session.instructions.updated",
+        "session.usage.updated",
+        "session.renamed",
+        "session.step.started",
+        "session.step.first-token",
+        "session.step.streamed",
+        "session.step.ended",
+        # OpenCode 2.4.3 tells the client that the MCP servers changed state.
+        # These are the only two MCP events the server publishes - they arrive
+        # when the MCP servers of the machine connect, so they reach the
+        # unfiltered stream whenever that happens to fall into the turn.
+        "mcp.resources.changed",
+        "mcp.status.changed",
+    }
+)
+
+#: The shape of an OpenCode version string: a major.minor.patch triple.
+OC_VERSION_RE: re.Pattern[str] = re.compile(r"^\d+\.\d+\.\d+")
 
 #: The unit of ``Session.Info.time`` - epoch milliseconds.
 SESSION_TIME_UNIT_MS: int = 1000

@@ -108,6 +108,20 @@ class OcClient:
         payload = await self._request("GET", "/api/agent", params={"location[directory]": directory})
         return list(payload or [])
 
+    async def model_list(self, directory: str) -> list[dict[str, Any]]:
+        """``GET /api/model`` - the models of one directory.
+
+        The location query is not optional in practice: without it the server
+        answers an empty list.
+        """
+        payload = await self._request("GET", "/api/model", params={"location[directory]": directory})
+        return list(payload or [])
+
+    async def model_default(self, directory: str) -> dict[str, Any] | None:
+        """``GET /api/model/default`` - the default model of one directory."""
+        payload = await self._request("GET", "/api/model/default", params={"location[directory]": directory})
+        return payload if isinstance(payload, dict) else None
+
     async def session_create(self, *, directory: str, agent: str, title: str | None = None) -> dict[str, Any]:
         """``POST /api/session`` - create a session for an agent."""
         body: dict[str, Any] = {

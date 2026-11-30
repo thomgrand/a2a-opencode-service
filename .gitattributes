@@ -1,0 +1,3 @@
+# The shell scripts run inside the container and in CI - their shebang needs
+# LF endings, whatever the checkout of the developer looks like.
+*.sh text eol=lf

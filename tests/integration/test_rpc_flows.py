@@ -6,12 +6,17 @@ card and the index, the send and the read-back) stays one test instead of two
 """
 
 import asyncio
+import base64
+import hashlib
 import json
+from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
+from urllib.request import url2pathname
 
 import pytest
 
-from tests.conftest import Sidecar, make_sidecar
+from tests.conftest import Sidecar, make_sidecar, wait_for
 from tests.mock_oc.app import Scenario, hold_turn, permission_turn, text_turn
 
 AGENTS = [
@@ -388,6 +393,31 @@ async def test_cancelling_a_queued_task_deletes_the_inbox_item() -> None:
 
 
 @pytest.mark.asyncio
+async def test_cancelling_a_task_removes_its_files(tmp_path: Path) -> None:
+    """A cancelled turn leaves no file behind."""
+    files_dir = tmp_path / "files"
+    scenario = _scenario(turns=[hold_turn()])
+    async with make_sidecar(scenario, files_enabled=True, files_dir=str(files_dir)) as sidecar:
+        await sidecar.mock.wait_for_stream()
+        message = {
+            "role": "ROLE_USER",
+            "messageId": "msg-client-cancel",
+            "parts": [{"text": "hold"}, _raw_part(b"bytes")],
+        }
+        task_id, reader = await _start_a_held_task(sidecar, message)
+        try:
+            task_dir = files_dir / hashlib.sha256(task_id.encode("utf-8")).hexdigest()[:16]
+            await wait_for(task_dir.exists)
+            response = await sidecar.rpc("CancelTask", {"id": task_id})
+            body = response.json()
+            assert "error" not in body, body
+            assert _task_of(body["result"])["status"]["state"] == "TASK_STATE_CANCELED"
+            assert not task_dir.exists()
+        finally:
+            reader.cancel()
+
+
+@pytest.mark.asyncio
 async def test_cancelling_a_finished_task_is_refused() -> None:
     async with make_sidecar(_scenario()) as sidecar:
         await sidecar.mock.wait_for_stream()
@@ -446,20 +476,156 @@ async def test_an_opencode_error_fails_the_task(error: dict, text: str) -> None:
             assert text in _status_text(task)
 
 
+# -- file parts ------------------------------------------------------------
+
+
+def _raw_part(payload: bytes, *, media_type: str = "image/png", filename: str = "circle.png") -> dict[str, Any]:
+    """An inline file part in the JSON-RPC wire shape."""
+    return {
+        "raw": base64.b64encode(payload).decode("ascii"),
+        "mediaType": media_type,
+        "filename": filename,
+    }
+
+
+def _file_path(uri: str) -> Path:
+    """The local path of a ``file://`` uri."""
+    return Path(url2pathname(urlparse(uri).path))
+
+
+@pytest.mark.asyncio
+async def test_a_raw_part_is_persisted_and_relayed_to_opencode(tmp_path: Path) -> None:
+    """The bytes reach OpenCode through the ``files`` field of the prompt."""
+    files_dir = tmp_path / "files"
+    payload = b"\x89PNG\r\n\x1a\nfake-image-bytes"
+    async with make_sidecar(_scenario(), files_enabled=True, files_dir=str(files_dir)) as sidecar:
+        await sidecar.mock.wait_for_stream()
+        message = {
+            "role": "ROLE_USER",
+            "messageId": "msg-client-files",
+            "parts": [{"text": "what is this?"}, _raw_part(payload)],
+        }
+        task = _task_of(await sidecar.result("SendMessage", {"message": message}))
+        assert task["status"]["state"] == "TASK_STATE_COMPLETED"
+
+        prompt = sidecar.mock.state.prompts[0]
+        assert len(prompt["files"]) == 1
+        attachment = prompt["files"][0]
+        assert attachment["name"] == "circle.png"
+        assert prompt["file_contents"] == [payload]
+
+        # The path is random and carries neither the task id nor the name.
+        path = _file_path(attachment["uri"])
+        assert path.parent.parent == files_dir
+        assert len(path.parent.name) == 16
+        assert int(path.parent.name, 16) >= 0
+        assert len(path.name) == 32
+        assert int(path.name, 16) >= 0
+        assert task["id"] not in str(path)
+        assert "circle.png" not in str(path)
+
+        # The files of a finished turn are gone.
+        digest = hashlib.sha256(task["id"].encode("utf-8")).hexdigest()[:16]
+        assert not (files_dir / digest).exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("part", "files_enabled", "max_bytes", "expected_code"),
+    [
+        pytest.param(
+            {"url": "http://example.com/x.png", "mediaType": "image/png"},
+            True,
+            10485760,
+            -32005,
+            id="url",
+        ),
+        pytest.param(
+            {"raw": base64.b64encode(b"bytes").decode("ascii")},
+            True,
+            10485760,
+            -32005,
+            id="no-media-type",
+        ),
+        pytest.param(_raw_part(b"far too many bytes"), True, 4, -32602, id="oversized"),
+        pytest.param(_raw_part(b"bytes"), False, 10485760, -32005, id="disabled"),
+    ],
+)
+async def test_a_file_part_is_refused(
+    tmp_path: Path,
+    part: dict[str, Any],
+    files_enabled: bool,
+    max_bytes: int,
+    expected_code: int,
+) -> None:
+    """A url part, a missing media type, an oversized file and a disabled feature are all refused."""
+    files_dir = tmp_path / "files"
+    async with make_sidecar(
+        _scenario(),
+        files_enabled=files_enabled,
+        files_dir=str(files_dir),
+        files_max_bytes=max_bytes,
+    ) as sidecar:
+        message = {
+            "role": "ROLE_USER",
+            "messageId": "msg-client-files",
+            "parts": [{"text": "look"}, part],
+        }
+        response = await sidecar.rpc("SendMessage", {"message": message})
+        body = response.json()
+        assert body["error"]["code"] == expected_code, body
+        assert not files_dir.exists()
+
+
+# -- the turn timeout -----------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_stalled_turn_fails_when_the_timeout_expires() -> None:
+    """A turn that never ends is interrupted and fails."""
+    scenario = _scenario(turns=[hold_turn()])
+    async with make_sidecar(scenario, blocking_timeout_seconds=0.01) as sidecar:
+        await sidecar.mock.wait_for_stream()
+        task = _task_of(await sidecar.result("SendMessage", {"message": _message("hold")}))
+        assert task["status"]["state"] == "TASK_STATE_FAILED"
+        assert sidecar.mock.state.interrupts
+
+
+@pytest.mark.asyncio
+async def test_a_failing_interrupt_does_not_break_the_timeout() -> None:
+    """The interrupt may fail - the task still ends as failed."""
+    scenario = _scenario(turns=[hold_turn()])
+    scenario.interrupt_error = {"status": 500, "_tag": "InternalError", "message": "boom"}
+    async with make_sidecar(scenario, blocking_timeout_seconds=0.01) as sidecar:
+        await sidecar.mock.wait_for_stream()
+        task = _task_of(await sidecar.result("SendMessage", {"message": _message("hold")}))
+        assert task["status"]["state"] == "TASK_STATE_FAILED"
+
+
+@pytest.mark.asyncio
+async def test_without_a_timeout_the_turn_may_run_as_long_as_it_wants() -> None:
+    """A timeout of 0 disables the deadline."""
+    async with make_sidecar(_scenario(), blocking_timeout_seconds=0.0) as sidecar:
+        await sidecar.mock.wait_for_stream()
+        task = _task_of(await sidecar.result("SendMessage", {"message": _message("hi")}))
+        assert task["status"]["state"] == "TASK_STATE_COMPLETED"
+
+
 # -- helpers --------------------------------------------------------------
 
 
-async def _start_a_held_task(sidecar: Sidecar) -> tuple[str, asyncio.Task]:
+async def _start_a_held_task(sidecar: Sidecar, message: dict | None = None) -> tuple[str, asyncio.Task]:
     """Start a turn that never terminates.
 
     Returns the task id and the reader task that keeps the event stream
-    open - the caller closes it.
+    open - the caller closes it. A message with a raw part persists files
+    that a cancel must remove.
     """
     payload = {
         "jsonrpc": "2.0",
         "id": 1,
         "method": "SendStreamingMessage",
-        "params": {"message": _message("hold")},
+        "params": {"message": message if message is not None else _message("hold")},
     }
     found: asyncio.Future[str] = asyncio.get_running_loop().create_future()
 

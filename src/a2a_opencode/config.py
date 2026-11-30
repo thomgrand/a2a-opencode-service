@@ -10,7 +10,7 @@ import os
 import re
 import sys
 from pathlib import Path
-from typing import Any, Literal, NoReturn
+from typing import Annotated, Any, Literal, NoReturn
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
@@ -21,6 +21,16 @@ SECRET_KEY_RE = re.compile(r"(?i)(password|secret|token|key)")
 #: Where the OpenCode CLI records the running server's url and password.
 SERVICE_JSON = Path.home() / ".local" / "state" / "opencode" / "service.json"
 
+#: The environment variables the sidecar reads and what each one is for -
+#: the doc tables render this map.
+ENV_VARS: dict[str, str] = {
+    "OC_URL": "The OpenCode server, e.g. `http://127.0.0.1:4096`. Needs `OPENCODE_PASSWORD` too.",
+    "OPENCODE_PASSWORD": "The Basic password of the OpenCode server (the user is always `opencode`).",
+    "A2A_API_KEYS": "The inbound bearer keys, comma separated. The JSON-RPC routes stay open when unset.",
+    "A2A_TLS_CERTFILE": "The TLS certificate of the sidecar's own HTTPS listener. Needs `A2A_TLS_KEYFILE` too.",
+    "A2A_TLS_KEYFILE": "The TLS key of the sidecar's own HTTPS listener. Needs `A2A_TLS_CERTFILE` too.",
+}
+
 
 def _fail(reason: str) -> NoReturn:
     """Abort with the supervisor's config-error exit code."""
@@ -28,14 +38,46 @@ def _fail(reason: str) -> NoReturn:
     raise SystemExit(2)
 
 
+def _env(name: str) -> str:
+    """The value of an environment variable - empty when it is unset.
+
+    The only place the environment is read.
+    """
+    return os.environ.get(name, "")
+
+
 class ServerConfig(BaseModel):
     """Where the sidecar listens and which URL it advertises."""
 
     model_config = ConfigDict(extra="forbid")
 
-    host: str = "127.0.0.1"
-    port: int = 8080
-    public_url: str | None = None
+    host: Annotated[str, Field(description="The listen host. `--host` overrides it.")] = "127.0.0.1"
+    port: Annotated[int, Field(description="The listen port. `--port` overrides it.")] = 8080
+    public_url: Annotated[
+        str | None,
+        Field(description="The url the agent cards advertise. Defaults to the listen address (`https` when TLS is on)."),
+    ] = None
+    blocking_timeout_seconds: Annotated[
+        float,
+        Field(description="How long a blocking turn may take. `0` disables the deadline."),
+    ] = 600.0
+
+
+class FilesConfig(BaseModel):
+    """The inline file parts the sidecar accepts.
+
+    ``dir`` is empty until the executor resolves it to
+    ``<sessions.cwd>/.a2a-files``.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: Annotated[bool, Field(description="Accept inline `raw` file parts.")] = False
+    max_bytes: Annotated[int, Field(gt=0, description="The size cap of one file part (10 MiB).")] = 10485760
+    dir: Annotated[
+        str,
+        Field(description="Where the uploaded files are persisted. Defaults to `<sessions.cwd>/.a2a-files`."),
+    ] = ""
 
 
 class SessionsConfig(BaseModel):
@@ -47,7 +89,10 @@ class SessionsConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    cwd: str = ""
+    cwd: Annotated[
+        str,
+        Field(description="The working directory of the sessions. Defaults to the working directory of the process."),
+    ] = ""
 
 
 class AgentsConfig(BaseModel):
@@ -55,7 +100,10 @@ class AgentsConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    patterns: list[str] = Field(default_factory=lambda: ["*"])
+    patterns: Annotated[
+        list[str],
+        Field(description="fnmatch globs, matched against the agent id and name."),
+    ] = ["*"]
 
 
 class PermissionsConfig(BaseModel):
@@ -63,7 +111,10 @@ class PermissionsConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    mode: Literal["passthrough", "deny"] = "passthrough"
+    mode: Annotated[
+        Literal["passthrough", "deny"],
+        Field(description="How a tool permission request is answered: `passthrough` asks the client, `deny` rejects it."),
+    ] = "passthrough"
 
 
 class CompatConfig(BaseModel):
@@ -71,7 +122,10 @@ class CompatConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    v03: bool = True
+    v03: Annotated[
+        bool,
+        Field(description="Also serve the legacy 0.3 method names and advertise a 0.3 interface."),
+    ] = True
 
 
 class OcConfig(BaseModel):
@@ -79,7 +133,7 @@ class OcConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    url: str | None = None
+    url: Annotated[str | None, Field(description="The OpenCode server. `OC_URL` overrides it.")] = None
 
 
 class Config(BaseModel):
@@ -87,12 +141,13 @@ class Config(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    server: ServerConfig = Field(default_factory=ServerConfig)
-    sessions: SessionsConfig = Field(default_factory=SessionsConfig)
-    agents: AgentsConfig = Field(default_factory=AgentsConfig)
-    permissions: PermissionsConfig = Field(default_factory=PermissionsConfig)
-    compat: CompatConfig = Field(default_factory=CompatConfig)
-    oc: OcConfig = Field(default_factory=OcConfig)
+    server: Annotated[ServerConfig, Field(description="Where the sidecar listens.")] = ServerConfig()
+    sessions: Annotated[SessionsConfig, Field(description="Where OpenCode runs the sessions.")] = SessionsConfig()
+    agents: Annotated[AgentsConfig, Field(description="Which OpenCode agents are published.")] = AgentsConfig()
+    permissions: Annotated[PermissionsConfig, Field(description="How tool permissions are handled.")] = PermissionsConfig()
+    compat: Annotated[CompatConfig, Field(description="The protocol compatibility switches.")] = CompatConfig()
+    oc: Annotated[OcConfig, Field(description="The OpenCode upstream.")] = OcConfig()
+    files: Annotated[FilesConfig, Field(description="The inline file parts the sidecar accepts.")] = FilesConfig()
 
 
 class Secrets(BaseModel):
@@ -112,6 +167,9 @@ class AppConfig(BaseModel):
     config: Config
     secrets: Secrets
     root: bool = False
+    #: The TLS certificate/key pair - environment-only, never from the yaml.
+    tls_certfile: str | None = None
+    tls_keyfile: str | None = None
 
 
 def _check_no_secret_keys(node: Any, path: str = "") -> None:
@@ -153,8 +211,8 @@ def _resolve_cwd(value: str) -> str:
 
 def _resolve_oc_credentials(yaml_url: str | None) -> tuple[str, str]:
     """Resolve the OpenCode url/password pair - explicit or discovered, never mixed."""
-    explicit_url = os.environ.get("OC_URL") or yaml_url or ""
-    explicit_password = os.environ.get("OPENCODE_PASSWORD") or ""
+    explicit_url = _env("OC_URL") or yaml_url or ""
+    explicit_password = _env("OPENCODE_PASSWORD")
     if bool(explicit_url) != bool(explicit_password):
         _fail(
             "OpenCode credentials must be given as a pair: set both OC_URL and "
@@ -183,8 +241,26 @@ def _resolve_api_keys(cli_keys: list[str] | None) -> list[str]:
     """Resolve the inbound bearer keys: CLI flags replace the env list entirely."""
     if cli_keys is not None:
         return [key.strip() for key in cli_keys if key.strip()]
-    raw = os.environ.get("A2A_API_KEYS", "")
+    raw = _env("A2A_API_KEYS")
     return [key.strip() for key in raw.split(",") if key.strip()]
+
+
+def _resolve_tls() -> tuple[str | None, str | None]:
+    """Resolve the optional TLS certificate/key pair from the environment.
+
+    The pair is environment-only: a yaml key named ``tls.keyfile`` would be
+    refused as a secret-looking key.
+    """
+    certfile = _env("A2A_TLS_CERTFILE").strip()
+    keyfile = _env("A2A_TLS_KEYFILE").strip()
+    if bool(certfile) != bool(keyfile):
+        _fail("TLS needs both A2A_TLS_CERTFILE and A2A_TLS_KEYFILE")
+    if not certfile:
+        return None, None
+    for name, value in (("A2A_TLS_CERTFILE", certfile), ("A2A_TLS_KEYFILE", keyfile)):
+        if not Path(value).expanduser().is_file():
+            _fail(f"{name} {value!r} is not an existing file")
+    return str(Path(certfile).expanduser()), str(Path(keyfile).expanduser())
 
 
 def agent_matches(agent: dict[str, Any], patterns: list[str]) -> bool:
@@ -225,11 +301,19 @@ def load_config(
 
     cwd = _resolve_cwd(config.sessions.cwd or str(Path.cwd()))
     config.sessions.cwd = cwd
+    tls_certfile, tls_keyfile = _resolve_tls()
     if not config.server.public_url:
-        config.server.public_url = f"http://{config.server.host}:{config.server.port}"
+        scheme = "https" if tls_certfile else "http"
+        config.server.public_url = f"{scheme}://{config.server.host}:{config.server.port}"
 
     oc_url, oc_password = _resolve_oc_credentials(config.oc.url)
     config.oc.url = oc_url
 
     secrets = Secrets(oc_password=SecretStr(oc_password), api_keys=_resolve_api_keys(api_keys))
-    return AppConfig(config=config, secrets=secrets, root=root)
+    return AppConfig(
+        config=config,
+        secrets=secrets,
+        root=root,
+        tls_certfile=tls_certfile,
+        tls_keyfile=tls_keyfile,
+    )

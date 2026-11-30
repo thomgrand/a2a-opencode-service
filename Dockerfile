@@ -1,4 +1,4 @@
-# The sidecar image: the Python sidecar plus a pinned OpenCode binary.
+# The sidecar image: the Python sidecar plus the latest stable OpenCode binary.
 #
 # The image has exactly one interpreted runtime - the Python of the base
 # image. OpenCode ships as a self-contained glibc binary, so no Node and no
@@ -10,9 +10,10 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends curl ca-certificates tar \
     && rm -rf /var/lib/apt/lists/*
 
-# The pinned OpenCode standalone binary (2.3.x - see the pin policy in the
-# README). --no-modify-path keeps the installer out of the shell profiles.
-RUN curl -fsSL https://opencode.ai/v2/install | bash -s -- --version 2.3.0 --no-modify-path
+# The latest stable OpenCode standalone binary (no --version: the image
+# always ships the latest, see the version policy in the README).
+# --no-modify-path keeps the installer out of the shell profiles.
+RUN curl -fsSL https://opencode.ai/v2/install | bash -s -- --no-modify-path
 ENV PATH="/root/.opencode/bin:$PATH"
 
 # The sidecar itself.
@@ -23,6 +24,7 @@ RUN pip install --no-cache-dir .
 
 # The demo agent of the e2e journey and the entrypoint.
 COPY docker/opencode.json /root/.config/opencode/opencode.json
+COPY docker/sidecar.yaml /etc/a2a-opencode/sidecar.yaml
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod +x /usr/local/bin/entrypoint.sh
 

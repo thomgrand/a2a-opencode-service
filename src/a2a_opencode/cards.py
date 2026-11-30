@@ -4,6 +4,7 @@ Turns an OpenCode ``Agent.Info`` into an A2A v1.0 agent card and builds the
 non-standard agent index served at ``GET /``.
 """
 
+import logging
 from typing import Any
 
 from a2a.types import (
@@ -17,8 +18,85 @@ from a2a.types import (
     StringList,
 )
 
+from .oc.client import OcClient, OcError
+
+logger = logging.getLogger(__name__)
+
 #: Where the root card lives in the multi-agent layout.
 ROOT_CARD_PATH = "/.well-known/agent-card.json"
+
+#: The media type an OpenCode model capability stands for.
+CAPABILITY_MEDIA_TYPES: dict[str, str] = {
+    "text": "text/plain",
+    "image": "image/*",
+    "video": "video/*",
+    "audio": "audio/*",
+    "pdf": "application/pdf",
+}
+
+#: The modes of an agent whose model the server does not know.
+FALLBACK_MODES: tuple[str, ...] = ("text/plain",)
+
+
+def _capability_modes(values: Any) -> list[str]:
+    """The media types of one capability list, in order."""
+    modes: list[str] = []
+    for value in values or []:
+        media_type = CAPABILITY_MEDIA_TYPES.get(str(value))
+        if media_type and media_type not in modes:
+            modes.append(media_type)
+    return modes
+
+
+def model_modes(model: dict[str, Any] | None) -> tuple[list[str], list[str]]:
+    """The input/output media types of an OpenCode model.
+
+    An unknown model advertises ``text/plain`` - the one mode every agent
+    supports.
+    """
+    if model is None:
+        return list(FALLBACK_MODES), list(FALLBACK_MODES)
+    capabilities = model.get("capabilities") or {}
+    inputs = _capability_modes(capabilities.get("input"))
+    outputs = _capability_modes(capabilities.get("output"))
+    return inputs or list(FALLBACK_MODES), outputs or list(FALLBACK_MODES)
+
+
+async def resolve_modes(
+    oc: OcClient,
+    agents: list[dict[str, Any]],
+    cwd: str,
+) -> dict[str, tuple[list[str], list[str]]]:
+    """The card modes of every agent, from the capabilities of its model.
+
+    The model list is read once for all agents and the default model only
+    when an agent names none. A model the server does not know falls back to
+    ``text/plain``.
+    """
+    try:
+        models = await oc.model_list(cwd)
+    except OcError as exc:
+        logger.warning("cannot read the OpenCode models: %s", exc)
+        models = []
+    by_id = {str(model.get("id", "")): model for model in models}
+
+    default_model: dict[str, Any] | None = None
+    default_loaded = False
+    modes: dict[str, tuple[list[str], list[str]]] = {}
+    for agent in agents:
+        reference = agent.get("model")
+        if isinstance(reference, dict):
+            model = by_id.get(str(reference.get("id", "")))
+        else:
+            if not default_loaded:
+                try:
+                    default_model = await oc.model_default(cwd)
+                except OcError as exc:
+                    logger.warning("cannot read the default OpenCode model: %s", exc)
+                default_loaded = True
+            model = default_model
+        modes[str(agent.get("id", ""))] = model_modes(model)
+    return modes
 
 
 def build_card(
@@ -29,6 +107,8 @@ def build_card(
     auth_enabled: bool,
     v03_compat: bool,
     server_version: str,
+    input_modes: list[str] | None = None,
+    output_modes: list[str] | None = None,
 ) -> AgentCard:
     """Build the A2A agent card of one OpenCode agent.
 
@@ -62,8 +142,8 @@ def build_card(
         description=description,
         version=server_version,
         capabilities=AgentCapabilities(streaming=True, push_notifications=False, extended_agent_card=False),
-        default_input_modes=["text"],
-        default_output_modes=["text"],
+        default_input_modes=list(input_modes) if input_modes else list(FALLBACK_MODES),
+        default_output_modes=list(output_modes) if output_modes else list(FALLBACK_MODES),
         skills=[
             AgentSkill(
                 id=agent_id,
