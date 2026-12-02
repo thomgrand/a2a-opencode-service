@@ -8,7 +8,7 @@ An [A2A](https://a2a-protocol.org) sidecar for [OpenCode V2](https://opencode.ai
 ## Requirements
 
 - A running OpenCode V2 API server, 2.3.0 or newer. An older one is refused, a newer one than the baseline (2.4.2) only warns - CI proves the fit against the latest stable OpenCode.
-- Python 3.12 or newer.
+- Python 3.15 or newer.
 
 ## Quickstart
 
@@ -34,7 +34,7 @@ docker build -t a2a-opencode .
 docker run --rm -p 8080:8080 -e OPENROUTER_API_KEY a2a-opencode
 ```
 
-The entrypoint starts OpenCode on `127.0.0.1:4096`, waits for its API and then runs the sidecar on `0.0.0.0:8080`. `OPENCODE_PASSWORD` is generated when it is not set.
+The entrypoint starts OpenCode on `127.0.0.1:4096`, waits for its API and then runs the sidecar on `0.0.0.0:8080`. `OPENCODE_PASSWORD` is generated when it is not set. The agent cards advertise the address the client can reach: set `A2A_PUBLIC_URL` to it, otherwise the card points at the container's own port.
 
 ## Talk to it
 
@@ -91,7 +91,7 @@ The yaml file (`-c/--config`) holds the non-secret settings, the environment hol
 - One OpenCode server per sidecar; no aggregation of several.
 - No push notifications, no extended card, no JWS signing, no REST or gRPC binding.
 - A blocking turn fails after `server.blocking_timeout_seconds` (10 minutes by default).
-- File parts are inline `raw` only and are off by default. A `url` part is refused. The uploaded files are removed when the turn ends - a restart leaves the orphans behind.
+- File parts are inline `raw` only and are off by default. A `url` part is refused. The uploaded files are removed when the turn ends - a restart sweeps whatever a crash left behind.
 
 ## Contributing
 

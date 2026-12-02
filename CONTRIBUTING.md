@@ -2,7 +2,7 @@
 
 ## Style
 
-- No `from __future__ import annotations`. Use modern annotation syntax (`list[str]`, `str | None`, `X | Y`) - it has to evaluate at runtime on the minimum supported Python (3.12).
+- No `from __future__ import annotations`. Use modern annotation syntax (`list[str]`, `str | None`, `X | Y`) - it has to evaluate at runtime on the minimum supported Python (3.15).
 - Pydantic models for anything that carries data (config, bindings, update instructions). The field metadata goes into `Annotated[..., Field(...)]`, not into the assignment.
 - Standard library logging only (`logging.basicConfig(level=INFO)` to stderr).
 
@@ -56,10 +56,13 @@ Without `OC_URL`/`OPENCODE_PASSWORD` the guard discovers the server in `~/.local
 export OPENROUTER_API_KEY=...
 uv run python scripts/e2e/run_e2e.py          # builds the image first
 uv run python scripts/e2e/run_e2e.py --no-build # reuse the image
+uv run python scripts/e2e/run_e2e.py --tck     # also run the A2A conformance TCK
 ```
+
+The `--tck` run arms the scripted conformance SUT in the container through the `A2A_COMPAT_TCK_SUT` environment variable. The image ships without it, so the switch is off by default.
 
 On Windows the runner drives docker through WSL (`wsl /usr/bin/docker`); override it with `DOCKER_CMD`. A container without a key is not obvious: OpenCode answers every prompt with "Free usage limit reached" and the journey fails as a FAILED task - the sidecar is fine, the model has no provider.
 
 ## CI
 
-`ci.yml` runs on every push and pull request: the unit checks, the free live guard against the latest stable OpenCode and the docs build. `opencode-latest.yml` runs daily and re-examines the latest stable release - the version it last looked at lives in the repo Actions variable `LAST_TESTED_OC_VERSION`, never in a committed file.
+`ci.yml` runs on every push and pull request: the unit checks, the free live guard against the latest stable OpenCode, the docker e2e suite with the A2A conformance TCK and the docs build. `opencode-latest.yml` runs daily and re-examines the latest stable release - the version it last looked at lives in the repo Actions variable `LAST_TESTED_OC_VERSION`, never in a committed file.

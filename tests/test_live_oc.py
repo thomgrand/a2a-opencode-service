@@ -70,7 +70,7 @@ def _credentials() -> tuple[str, str]:
     if SERVICE_JSON.is_file():
         try:
             found = json.loads(SERVICE_JSON.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except OSError, json.JSONDecodeError:
             return "", ""
         if isinstance(found, dict):
             return str(found.get("url", "")), str(found.get("password", ""))

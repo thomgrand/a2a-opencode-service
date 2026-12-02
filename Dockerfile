@@ -3,7 +3,7 @@
 # The image has exactly one interpreted runtime - the Python of the base
 # image. OpenCode ships as a self-contained glibc binary, so no Node and no
 # npm are needed anywhere in the image.
-FROM python:3.13-slim
+FROM python:3.15-slim
 
 # The OpenCode installer drives curl and tar.
 RUN apt-get update \

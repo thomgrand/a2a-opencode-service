@@ -6,6 +6,7 @@ Everything else receives validated values through :class:`AppConfig`.
 
 import fnmatch
 import json
+import math
 import os
 import re
 import sys
@@ -29,6 +30,13 @@ ENV_VARS: dict[str, str] = {
     "A2A_API_KEYS": "The inbound bearer keys, comma separated. The JSON-RPC routes stay open when unset.",
     "A2A_TLS_CERTFILE": "The TLS certificate of the sidecar's own HTTPS listener. Needs `A2A_TLS_KEYFILE` too.",
     "A2A_TLS_KEYFILE": "The TLS key of the sidecar's own HTTPS listener. Needs `A2A_TLS_CERTFILE` too.",
+    "A2A_COMPAT_TCK_SUT": (
+        "Answer the A2A conformance TCK's scripted message-id scenarios with canned "
+        "updates instead of a model turn (conformance runs only)."
+    ),
+    "A2A_COMPAT_TCK_HOLD_SECONDS": (
+        "How long the conformance SUT holds a resubscribe task working, in seconds (conformance runs only)."
+    ),
 }
 
 
@@ -170,6 +178,9 @@ class AppConfig(BaseModel):
     #: The TLS certificate/key pair - environment-only, never from the yaml.
     tls_certfile: str | None = None
     tls_keyfile: str | None = None
+    #: The conformance switch - environment-only, never from the yaml.
+    tck_sut: bool = False
+    tck_hold_seconds: float = 4.0
 
 
 def _check_no_secret_keys(node: Any, path: str = "") -> None:
@@ -263,6 +274,29 @@ def _resolve_tls() -> tuple[str | None, str | None]:
     return str(Path(certfile).expanduser()), str(Path(keyfile).expanduser())
 
 
+def _resolve_tck() -> tuple[bool, float]:
+    """Resolve the conformance switch from the environment.
+
+    The pair is environment-only: a yaml key named ``compat.tck_sut`` is
+    refused, because the conformance suite arms the scripted SUT - not the
+    user's config file. The hold is validated only when the switch is on -
+    a conformance setting must not stop a production startup.
+    """
+    raw = _env("A2A_COMPAT_TCK_SUT").strip().lower()
+    enabled = raw in {"1", "true", "yes", "on"}
+    seconds = 4.0
+    if enabled:
+        hold = _env("A2A_COMPAT_TCK_HOLD_SECONDS").strip()
+        if hold:
+            try:
+                seconds = float(hold)
+            except ValueError:
+                _fail("A2A_COMPAT_TCK_HOLD_SECONDS must be a number")
+            if not math.isfinite(seconds) or seconds <= 0:
+                _fail("A2A_COMPAT_TCK_HOLD_SECONDS must be a positive number")
+    return enabled, seconds
+
+
 def agent_matches(agent: dict[str, Any], patterns: list[str]) -> bool:
     """Whether an OpenCode agent is published under the given glob patterns.
 
@@ -279,6 +313,7 @@ def load_config(
     root: bool = False,
     host: str | None = None,
     port: int | None = None,
+    public_url: str | None = None,
     api_keys: list[str] | None = None,
 ) -> AppConfig:
     """Load, validate and merge the yaml file, the environment and the CLI."""
@@ -292,6 +327,8 @@ def load_config(
         server["host"] = host
     if port is not None:
         server["port"] = port
+    if public_url is not None:
+        server["public_url"] = public_url
     data["server"] = server
 
     try:
@@ -310,10 +347,13 @@ def load_config(
     config.oc.url = oc_url
 
     secrets = Secrets(oc_password=SecretStr(oc_password), api_keys=_resolve_api_keys(api_keys))
+    tck_sut, tck_hold_seconds = _resolve_tck()
     return AppConfig(
         config=config,
         secrets=secrets,
         root=root,
         tls_certfile=tls_certfile,
         tls_keyfile=tls_keyfile,
+        tck_sut=tck_sut,
+        tck_hold_seconds=tck_hold_seconds,
     )

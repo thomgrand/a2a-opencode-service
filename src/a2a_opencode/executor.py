@@ -315,12 +315,23 @@ class OcAgentExecutor(AgentExecutor):
         bus: OcEventBus,
         registry: TaskRegistry,
         cfg: Config,
+        *,
+        tck_sut: bool = False,
+        tck_hold_seconds: float = 4.0,
     ) -> None:
         self.agent_id = agent_id
         self.oc = oc
         self.bus = bus
         self.registry = registry
         self.cfg = cfg
+        #: The scripted TCK scenarios - only there in a conformance run. The
+        #: module is imported inside the branch: a production process never
+        #: loads the conformance code.
+        self._tck: TckSut | None = None
+        if tck_sut:
+            from .tck_sut import TckSut
+
+            self._tck = TckSut(tck_hold_seconds)
 
     # -- A2A entry points --------------------------------------------------
 
@@ -332,13 +343,23 @@ class OcAgentExecutor(AgentExecutor):
         task_id = str(context.task_id or "")
         context_id = str(context.context_id or "")
 
+        updater = TaskUpdater(event_queue=event_queue, task_id=task_id, context_id=context_id)
+
+        # The scripted scenarios bypass OpenCode entirely: they answer with
+        # canned updates and never touch the registry. A follow-up on an open
+        # scripted task belongs to the scenario too - its message id is its own.
+        if self._tck is not None and (self._tck.handles(message) or self._tck.owns(context.current_task)):
+            # The content types are checked like on the normal path: a
+            # scripted turn refuses what a real turn refuses.
+            _parts_and_decision(message)
+            await self._tck.run(message, context, updater)
+            return
+
         # The SDK stamps a task id on every message, so only the task the
         # store knows tells a new task from a referenced one.
         current_task = context.current_task
         binding = self.registry.find(task_id) if current_task is not None else None
         action = decide_action(message, current_task, binding)
-
-        updater = TaskUpdater(event_queue=event_queue, task_id=task_id, context_id=context_id)
 
         if action is Action.NEW_TASK:
             await self._start_new_task(context, updater, task_id, context_id)
@@ -353,6 +374,14 @@ class OcAgentExecutor(AgentExecutor):
     async def cancel(self, context: RequestContext, event_queue: EventQueue) -> None:
         """Cancel a running or queued turn."""
         task_id = str(context.task_id or "")
+        updater = TaskUpdater(
+            event_queue=event_queue,
+            task_id=task_id,
+            context_id=str(context.context_id or ""),
+        )
+        # A scripted task is not in the registry - the TCK cancels it anyway.
+        if self._tck is not None and await self._tck.cancel(task_id, updater):
+            return
         try:
             binding = self.registry.get(task_id)
         except KeyError:
@@ -361,11 +390,6 @@ class OcAgentExecutor(AgentExecutor):
         interrupted = await self.oc.interrupt(binding.session_id)
         if not interrupted and binding.inbox_id:
             await self.oc.inbox_cancel(binding.session_id, binding.inbox_id)
-        updater = TaskUpdater(
-            event_queue=event_queue,
-            task_id=task_id,
-            context_id=str(context.context_id or ""),
-        )
         await updater.cancel()
         self.registry.set_state(task_id, TaskState.TASK_STATE_CANCELED)
         self._cleanup_files(task_id)
@@ -480,9 +504,8 @@ class OcAgentExecutor(AgentExecutor):
         The client-controlled task id never becomes a path segment: the
         directory is named after its hash.
         """
-        base = Path(self.cfg.files.dir) if self.cfg.files.dir else Path(self.cfg.sessions.cwd) / FILES_DIR_NAME
         digest = hashlib.sha256(task_id.encode("utf-8")).hexdigest()[:16]
-        return base / digest
+        return files_base_dir(self.cfg) / digest
 
     def _persist_files(self, message: Message | None, task_id: str) -> list[dict[str, Any]]:
         """Persist the raw parts of a message and describe them for OpenCode.
@@ -535,9 +558,10 @@ class OcAgentExecutor(AgentExecutor):
         timeout of 0 disables the deadline.
         """
         timeout = self.cfg.server.blocking_timeout_seconds
+        finished = False
         try:
             async with asyncio.timeout(timeout if timeout > 0 else None):
-                await self._consume_events(binding, queue, updater)
+                finished = await self._consume_events(binding, queue, updater)
         except TimeoutError:
             logger.warning("the turn of task %s timed out", binding.task_id)
             try:
@@ -547,20 +571,32 @@ class OcAgentExecutor(AgentExecutor):
             await _fail_turn(updater, "the turn timed out")
             self.registry.set_state(binding.task_id, TaskState.TASK_STATE_FAILED)
             self.registry.clear_active(binding.task_id)
+            return
+        if not finished:
+            # The queue closed under the turn: the event stream is gone.
+            logger.warning("the OpenCode event stream of task %s went away", binding.task_id)
+            await _fail_turn(updater, "the OpenCode event stream went away")
+            self.registry.set_state(binding.task_id, TaskState.TASK_STATE_FAILED)
+            self.registry.clear_active(binding.task_id)
 
     async def _consume_events(
         self,
         binding: TaskBinding,
         queue: asyncio.Queue,
         updater: TaskUpdater,
-    ) -> None:
-        """Consume session events until the turn ends."""
+    ) -> bool:
+        """Consume session events until the turn ends.
+
+        Returns True when the turn reached a terminal update and False when
+        the queue closed under it - the ``None`` sentinel means the event
+        stream is gone.
+        """
         accumulated: dict[str, str] = {}
         created: set[str] = set()
         while True:
             event = await queue.get()
             if event is None:
-                return
+                return False
             event_type = str(event.get("type", ""))
             data = event.get("data") or {}
             target = self._resolve_target(event_type, data, binding.session_id)
@@ -569,7 +605,7 @@ class OcAgentExecutor(AgentExecutor):
             for update in oc_event_to_update(event, binding, accumulated):
                 finished = await self._apply(update, binding, updater, accumulated, created, data)
                 if finished:
-                    return
+                    return True
 
     async def _apply(
         self,
@@ -698,6 +734,32 @@ def _message_text(message: Message) -> str:
     """The text of a message, joined with newlines."""
     text, _ = _parts_and_decision(message)
     return text
+
+
+def files_base_dir(cfg: Config) -> Path:
+    """The directory the persisted task files live in."""
+    if cfg.files.dir:
+        return Path(cfg.files.dir)
+    return Path(cfg.sessions.cwd) / FILES_DIR_NAME
+
+
+def sweep_orphaned_files(cfg: Config) -> int:
+    """Remove every task directory the files dir holds; return the count.
+
+    At startup nothing on disk is owned any more - the task registry lives
+    in memory and is empty - so whatever is there is what a crashed run left
+    behind. A directory that cannot be removed is left alone: it must not
+    block the startup.
+    """
+    base = files_base_dir(cfg)
+    if not base.is_dir():
+        return 0
+    removed = 0
+    for child in base.iterdir():
+        shutil.rmtree(child, ignore_errors=True)
+        if not child.exists():
+            removed += 1
+    return removed
 
 
 async def _fail_turn(updater: TaskUpdater, text: str) -> None:

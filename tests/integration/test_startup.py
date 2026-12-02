@@ -13,10 +13,12 @@ import pytest
 import typer
 from fastapi import FastAPI
 
-from a2a_opencode.__main__ import _agent_list, _check_version, server_config
+import a2a_opencode.__main__ as entrypoint
+from a2a_opencode.__main__ import _agent_list, _check_version, _serve, server_config
 from a2a_opencode.config import load_config
 from a2a_opencode.oc.client import OcClient
-from tests.conftest import build_sidecar, make_sidecar, serve
+from a2a_opencode.oc.eventbus import OcEventBus
+from tests.conftest import build_sidecar, make_config, make_sidecar, serve
 from tests.mock_oc.app import DEFAULT_AGENT, Scenario, create_mock_app, text_turn
 
 
@@ -75,6 +77,10 @@ def test_the_cli_overrides_the_config_file(tmp_path: Path, monkeypatch: pytest.M
     assert cfg.config.server.host == "0.0.0.0"
     assert cfg.config.server.port == 2222
     assert cfg.config.server.public_url == "http://0.0.0.0:2222"
+    # The advertised card address has its own override.
+    cards = load_config(config_file, public_url="http://cards.example")
+    assert cards.config.server.public_url == "http://cards.example"
+    assert load_config(config_file).config.server.public_url == "http://10.0.0.1:1111"
 
 
 # -- the version gate ------------------------------------------------------
@@ -218,13 +224,15 @@ async def test_the_card_advertises_the_media_types_of_the_model(
     default_model: dict[str, Any] | None,
     expected_input: list[str],
 ) -> None:
-    """The card modes come from the capabilities of the agent's model."""
+    """The card modes come from the capabilities of the agent's model, and the card is cacheable."""
     scenario = Scenario(agents=[agent], default_agent="build", models=models, default_model=default_model)
     async with make_sidecar(scenario) as sidecar:
         response = await sidecar.client.get("/a2a/build/.well-known/agent-card.json")
         card = response.json()
         assert card["defaultInputModes"] == expected_input
         assert card["defaultOutputModes"] == ["text/plain"]
+        # The card is a public document - the spec asks it to be cacheable.
+        assert "max-age" in response.headers["cache-control"]
 
 
 # -- the startup race ------------------------------------------------------
@@ -242,3 +250,74 @@ async def test_the_sidecar_waits_for_real_agents_after_empty_answers(tmp_path: P
         finally:
             await oc.aclose()
         assert agents == scenario.agents_after_calls
+
+
+@pytest.mark.asyncio
+async def test_the_sidecar_waits_for_the_configured_agents(tmp_path: Path) -> None:
+    """A stable agent list without the configured agent is not the answer."""
+    demo = {**DEFAULT_AGENT, "id": "a2a-demo", "name": "a2a-demo"}
+    scenario = Scenario(
+        agents=[DEFAULT_AGENT],
+        warmup_agents=[DEFAULT_AGENT],
+        empty_agent_calls=2,
+        agents_after_calls=[DEFAULT_AGENT, demo],
+        config_agents=["a2a-demo"],
+        disabled_agents=["a2a-off"],
+    )
+    app = create_mock_app(scenario)
+    async with serve(app) as mock_url:
+        oc = OcClient(mock_url, scenario.password)
+        try:
+            expected = await oc.config_agents()
+            agents = await _agent_list(oc, str(tmp_path), expected=expected, settle=0)
+        finally:
+            await oc.aclose()
+        # A disabled agent is never listed by OpenCode, so it is not waited for.
+        assert expected == {"a2a-demo"}
+        assert [agent["id"] for agent in agents] == ["build", "a2a-demo"]
+
+
+@pytest.mark.asyncio
+async def test_a_configured_agent_that_never_shows_up_fails_the_startup(tmp_path: Path) -> None:
+    """A configured agent that never appears is a startup error."""
+    scenario = Scenario(agents=[DEFAULT_AGENT], config_agents=["a2a-demo"])
+    app = create_mock_app(scenario)
+    async with serve(app) as mock_url:
+        oc = OcClient(mock_url, scenario.password)
+        try:
+            with pytest.raises(typer.Exit) as failure:
+                await _agent_list(oc, str(tmp_path), expected={"a2a-demo"}, settle=0, timeout=0)
+        finally:
+            await oc.aclose()
+        assert failure.value.exit_code == 2
+
+
+@pytest.mark.asyncio
+async def test_a_fatal_event_stream_exits_with_code_one(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The fatal drain shuts the server down and the process exits with code 1."""
+    app = create_mock_app(Scenario(agents=[DEFAULT_AGENT], default_agent="build"))
+    async with serve(app) as mock_url:
+        buses: list[OcEventBus] = []
+
+        class _Bus(OcEventBus):
+            """The entrypoint's bus - it remembers itself for the test."""
+
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                super().__init__(*args, **kwargs)
+                buses.append(self)
+
+        class _Server:
+            """A uvicorn server that never listens - it reports the fatal error."""
+
+            def __init__(self, config: Any) -> None:
+                self.config = config
+                self.should_exit = False
+
+            async def serve(self) -> None:
+                buses[0].fatal("the event stream went away")
+
+        monkeypatch.setattr(entrypoint, "OcEventBus", _Bus)
+        monkeypatch.setattr(entrypoint.uvicorn, "Server", _Server)
+        with pytest.raises(SystemExit) as failure:
+            await _serve(make_config(mock_url))
+    assert failure.value.code == 1

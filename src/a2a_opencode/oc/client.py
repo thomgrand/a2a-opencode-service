@@ -197,6 +197,21 @@ class OcClient:
                 return info if isinstance(info, dict) else {}
         return {}
 
+    async def config_agents(self) -> set[str]:
+        """The agent ids the OpenCode configuration declares.
+
+        OpenCode merges the global configuration into its agent list only
+        after it loaded it, so the declared ids are the ones the startup
+        has to wait for. A disabled agent is the exception: OpenCode
+        removes it from its list instead of adding it, so waiting for it
+        would never end.
+        """
+        info = await self.config_get()
+        agents = info.get("agents")
+        if not isinstance(agents, dict):
+            return set()
+        return {str(name) for name, item in agents.items() if not (isinstance(item, dict) and item.get("disabled"))}
+
     async def event_stream(
         self,
         types: list[str],

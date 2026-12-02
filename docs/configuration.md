@@ -16,7 +16,7 @@ Pass it with `-c/--config`. Every key is optional:
 
 {{ config_schema() }}
 
-The `files` block holds the inline file parts: `files.enabled` turns them on (off by default), `files.max_bytes` caps one file at 10 MiB, `files.dir` says where they are persisted (default `<sessions.cwd>/.a2a-files`). A part with a `url` is refused - the sidecar never fetches one.
+The `files` block holds the inline file parts: `files.enabled` turns them on (off by default), `files.max_bytes` caps one file at 10 MiB, `files.dir` says where they are persisted (default `<sessions.cwd>/.a2a-files`). A part with a `url` is refused - the sidecar never fetches one. The files directory is swept at startup: every directory under it belongs to a crashed run, so it is removed before the sidecar serves.
 
 ## Environment variables
 

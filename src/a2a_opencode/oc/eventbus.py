@@ -3,12 +3,12 @@
 One ``GET /api/event`` subscription for the whole process, fanned out to the
 queues of the sessions that are currently in use. The bus also owns the
 stream's health: a stale stream is resubscribed, a stream that stays stale
-kills the process so a supervisor can restart it.
+(or that refuses our credentials) is drained - every waiting turn fails
+cleanly and the owner of the bus shuts the server down.
 """
 
 import asyncio
 import logging
-import os
 import time
 from collections.abc import Awaitable, Callable
 
@@ -45,6 +45,11 @@ EVENT_TYPES = [
 #: A queue with more entries than this is a health problem worth a log line.
 BACKLOG_WARN_LIMIT = 10_000
 
+#: The hard ceiling of a subscriber queue. The oldest event is dropped when
+#: the queue is full - the OpenCode stream is the source of truth, so the
+#: freshest state wins.
+QUEUE_MAX_SIZE = 2 * BACKLOG_WARN_LIMIT
+
 
 class OcEventBus:
     """Fans one OpenCode event stream out to per-session queues."""
@@ -55,10 +60,12 @@ class OcEventBus:
         *,
         heartbeat_timeout: float = 60.0,
         clock: Callable[[], float] = time.time,
+        queue_bound: int = QUEUE_MAX_SIZE,
     ) -> None:
         self._client = client
         self._heartbeat_timeout = heartbeat_timeout
         self._clock = clock
+        self._queue_bound = queue_bound
         self._queues: dict[str, list[asyncio.Queue]] = {}
         self._reconcilers: list[Callable[[], Awaitable[None]]] = []
         self._consume_task: asyncio.Task[None] | None = None
@@ -71,6 +78,9 @@ class OcEventBus:
         self._stale_ticks = 0
         self._stopping = False
         self._warned_backlog: set[int] = set()
+        #: Called once when the stream is fatally dead - the app owner decides
+        #: what happens (the entrypoint shuts the server down).
+        self.on_fatal: Callable[[str], None] | None = None
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -91,7 +101,7 @@ class OcEventBus:
             if task is not None:
                 try:
                     await task
-                except (asyncio.CancelledError, Exception):  # noqa: B014
+                except asyncio.CancelledError, Exception:  # noqa: B014
                     pass
         self._consume_task = None
         self._watch_task = None
@@ -105,9 +115,7 @@ class OcEventBus:
         Every subscriber gets its own queue: two tasks of the same session must
         not steal each other's events.
         """
-        # shortcut: unbounded queue; OC stream is the source of truth, log
-        # >10k backlog as a health signal
-        queue: asyncio.Queue = asyncio.Queue()
+        queue: asyncio.Queue = asyncio.Queue(maxsize=self._queue_bound)
         self._queues.setdefault(session_id, []).append(queue)
         return queue
 
@@ -128,11 +136,24 @@ class OcEventBus:
             if not queues:
                 self._queues.pop(session_id, None)
         for dropped_queue in dropped:
-            dropped_queue.put_nowait(None)
+            self._warned_backlog.discard(id(dropped_queue))
+            self._put(dropped_queue, None)
 
     def publish_synthetic(self, session_id: str, event: dict) -> None:
         """Publish a synthesized event into the queues of a session."""
         self._publish(session_id, event)
+
+    def _put(self, queue: asyncio.Queue, event: dict | None) -> None:
+        """Put one event into a queue, dropping the oldest one when it is full.
+
+        The event loop is single-threaded and ``_publish`` has no await point,
+        so the queue cannot change between the two operations.
+        """
+        try:
+            queue.put_nowait(event)
+        except asyncio.QueueFull:
+            queue.get_nowait()
+            queue.put_nowait(event)
 
     def _publish(self, session_id: str, event: dict | None) -> None:
         for queue in self._queues.get(session_id, []):
@@ -145,7 +166,24 @@ class OcEventBus:
                 )
             elif queue.qsize() <= BACKLOG_WARN_LIMIT:
                 self._warned_backlog.discard(id(queue))
-            queue.put_nowait(event)
+            self._put(queue, event)
+
+    # -- the fatal drain ----------------------------------------------------
+
+    def fatal(self, reason: str) -> None:
+        """End every subscription and tell the owner that the stream is dead.
+
+        The ``None`` sentinel reaches every waiting turn, so it fails cleanly
+        instead of hanging. ``on_fatal`` decides what happens next - the
+        entrypoint shuts the server down.
+        """
+        logger.error("%s", reason)
+        self._stopping = True
+        for queues in list(self._queues.values()):
+            for queue in list(queues):
+                self._put(queue, None)
+        if self.on_fatal is not None:
+            self.on_fatal(reason)
 
     # -- reconcilers -------------------------------------------------------
 
@@ -181,8 +219,7 @@ class OcEventBus:
         except asyncio.CancelledError:
             raise
         except OcAuthError:
-            logger.error("OpenCode rejected our credentials on the event stream")
-            os._exit(1)
+            self.fatal("OpenCode rejected our credentials on the event stream")
         except Exception as exc:
             if not self._stopping:
                 logger.warning("OpenCode event stream ended: %s", exc)
@@ -230,7 +267,11 @@ class OcEventBus:
                 await asyncio.sleep(delay)
 
     async def _watch_loop(self) -> None:
-        """Watch the heartbeat age; a stale stream is resubscribed, then fatal."""
+        """Watch the heartbeat age; a stale stream is resubscribed, then drained.
+
+        The second stale tick is fatal: the bus drains its queues and the
+        owner of the bus shuts the server down.
+        """
         interval = max(self._heartbeat_timeout / 3, 0.01)
         while not self._stopping:
             await asyncio.sleep(interval)
@@ -240,10 +281,8 @@ class OcEventBus:
                 if self._stale_ticks == 1:
                     self._force_resubscribe()
                 else:
-                    logger.error("OpenCode event stream stays stale - exiting")
-                    # shortcut: os._exit instead of a graceful drain; the
-                    # supervisor restarts the service.
-                    os._exit(1)
+                    self.fatal("OpenCode event stream stays stale - draining")
+                    return
             else:
                 self._stale_ticks = 0
 

@@ -54,6 +54,7 @@ jobs:
       - uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
+          python-version: "3.15"
       - run: uv sync --all-groups
       - run: uv run ruff check . && uv run ruff format --check . && uv run pyright
       - run: uv run pytest
@@ -69,6 +70,7 @@ jobs:
       - uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
+          python-version: "3.15"
       - run: uv sync --all-groups
       - name: Install the latest OpenCode
         run: |
@@ -97,6 +99,7 @@ jobs:
       - uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
+          python-version: "3.15"
       - run: uv sync --all-groups
       - name: Install the latest OpenCode
         run: |

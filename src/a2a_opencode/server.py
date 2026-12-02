@@ -32,7 +32,7 @@ from starlette.responses import JSONResponse, Response
 
 from .cards import ROOT_CARD_PATH, index_payload
 from .config import AppConfig
-from .executor import OcAgentExecutor
+from .executor import OcAgentExecutor, sweep_orphaned_files
 from .oc.client import OcClient, OcError
 from .oc.eventbus import OcEventBus
 
@@ -40,6 +40,11 @@ logger = logging.getLogger(__name__)
 
 #: The JSON-RPC path of a published agent in the multi-agent layout.
 AGENT_RPC_PREFIX = "/a2a"
+
+#: The cache directive of the agent card endpoint. The spec asks for one
+#: (the card changes rarely - the agent set is frozen at startup) and the
+#: ETag of the route makes a revalidation cheap.
+CARD_CACHE_CONTROL = "public, max-age=300"
 
 
 class ApiKeyUser(User, BaseUser):
@@ -126,6 +131,11 @@ def build_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        # Whatever a crashed run left behind is orphaned by definition: the
+        # task registry is in memory and empty at startup.
+        removed = sweep_orphaned_files(cfg.config)
+        if removed:
+            logger.info("swept %d orphaned task file directories", removed)
         await bus.start()
         try:
             yield
@@ -147,7 +157,11 @@ def build_app(
 
     if cfg.root:
         agent_id = next(iter(cards))
-        card_routes += create_agent_card_routes(cards[agent_id], card_url=ROOT_CARD_PATH)
+        card_routes += create_agent_card_routes(
+            cards[agent_id],
+            card_url=ROOT_CARD_PATH,
+            cache_control=CARD_CACHE_CONTROL,
+        )
         rpc_routes += create_jsonrpc_routes(
             handlers[agent_id],
             rpc_url="/",
@@ -157,7 +171,11 @@ def build_app(
     else:
         for agent_id, card in cards.items():
             rpc_url = f"{AGENT_RPC_PREFIX}/{agent_id}/"
-            card_routes += create_agent_card_routes(card, card_url=f"{rpc_url}.well-known/agent-card.json")
+            card_routes += create_agent_card_routes(
+                card,
+                card_url=f"{rpc_url}.well-known/agent-card.json",
+                cache_control=CARD_CACHE_CONTROL,
+            )
             rpc_routes += create_jsonrpc_routes(
                 handlers[agent_id],
                 rpc_url=rpc_url,
@@ -196,7 +214,10 @@ def build_app(
             """The cached card of the default agent; 404 when there is none."""
             if root_card is None:
                 return JSONResponse({"error": "no agent published"}, status_code=404)
-            return JSONResponse(agent_card_to_dict(root_card))
+            return JSONResponse(
+                agent_card_to_dict(root_card),
+                headers={"Cache-Control": CARD_CACHE_CONTROL},
+            )
 
     if cfg.secrets.api_keys:
         app.add_middleware(

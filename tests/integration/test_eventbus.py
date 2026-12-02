@@ -5,13 +5,14 @@ resubscribed and the reconcile recovers the state the dead stream missed.
 """
 
 import asyncio
+import logging
 import time
 from typing import Any
 
 import pytest
 
 from a2a_opencode.oc.client import OcClient
-from a2a_opencode.oc.eventbus import OcEventBus
+from a2a_opencode.oc.eventbus import BACKLOG_WARN_LIMIT, OcEventBus
 from tests.conftest import Sidecar, make_sidecar, serve, wait_for
 from tests.mock_oc.app import Scenario, create_mock_app, hold_turn
 
@@ -116,6 +117,24 @@ class _OneShotClock:
         self._jump = seconds
 
 
+class _StuckClock:
+    """A clock that jumps forward and stays there.
+
+    Every reading after the jump is the jumped one, so the watchdog reaches
+    its fatal second tick.
+    """
+
+    def __init__(self) -> None:
+        self.now = time.time()
+        self._jump = 0.0
+
+    def __call__(self) -> float:
+        return self.now + self._jump
+
+    def jump(self, seconds: float) -> None:
+        self._jump = seconds
+
+
 @pytest.mark.asyncio
 async def test_the_bus_holds_a_single_stream_open() -> None:
     """A live subscription is never replaced by a second one."""
@@ -153,3 +172,96 @@ async def test_a_stale_event_stream_is_resubscribed() -> None:
         finally:
             await bus.stop()
             await client.aclose()
+
+
+# -- the bounded queue ------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_full_queue_drops_the_oldest_event_and_warns_once(caplog: pytest.LogCaptureFixture) -> None:
+    """The queue never grows past its bound - the freshest event wins, and the overflow warns once."""
+    app = create_mock_app(Scenario(agents=AGENTS))
+    async with serve(app) as url:
+        client = OcClient(url, "test-password")
+        bus = OcEventBus(client, queue_bound=BACKLOG_WARN_LIMIT + 2)
+        try:
+            queue = bus.subscribe("session-1")
+            with caplog.at_level(logging.WARNING):
+                for index in range(BACKLOG_WARN_LIMIT + 3):
+                    bus.publish_synthetic("session-1", {"type": "session.idle", "data": {"index": index}})
+            warnings = [record for record in caplog.records if "backlog" in record.getMessage()]
+            assert len(warnings) == 1
+            # The queue is full - the oldest event went, the freshest stayed.
+            assert queue.qsize() == BACKLOG_WARN_LIMIT + 2
+            drained = [queue.get_nowait() for _ in range(queue.qsize())]
+            assert drained[0]["data"]["index"] == 1
+            assert drained[-1]["data"]["index"] == BACKLOG_WARN_LIMIT + 2
+        finally:
+            await client.aclose()
+
+
+# -- the fatal drain --------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_dead_event_stream_drains_the_subscribers() -> None:
+    """A stream that stays stale and one that refuses the credentials end the subscriptions."""
+    # The second stale tick ends the subscriptions instead of killing the process.
+    app = create_mock_app(Scenario(agents=AGENTS, heartbeats=False))
+    async with serve(app) as url:
+        state = app.state.oc
+        clock = _StuckClock()
+        client = OcClient(url, "test-password")
+        bus = OcEventBus(client, heartbeat_timeout=0.3, clock=clock)
+        fatal: list[str] = []
+        bus.on_fatal = fatal.append
+        queue = bus.subscribe("session-1")
+        await bus.start()
+        try:
+            await wait_for(lambda: state.streams_opened >= 1)
+            clock.jump(100)
+            await wait_for(lambda: bool(fatal), timeout=20)
+            assert "stale" in fatal[0]
+            assert await asyncio.wait_for(queue.get(), timeout=5) is None
+            # The bus gave up: it never opens a third stream.
+            await asyncio.sleep(0.5)
+            assert state.streams_opened <= 2
+            assert len(fatal) == 1
+        finally:
+            await bus.stop()
+            await client.aclose()
+
+    # Wrong credentials end the subscriptions like a stale stream does.
+    app = create_mock_app(Scenario(agents=AGENTS))
+    async with serve(app) as url:
+        client = OcClient(url, "wrong-password")
+        bus = OcEventBus(client)
+        fatal: list[str] = []
+        bus.on_fatal = fatal.append
+        queue = bus.subscribe("session-1")
+        await bus.start()
+        try:
+            await wait_for(lambda: bool(fatal), timeout=20)
+            assert "credentials" in fatal[0]
+            assert len(fatal) == 1
+            assert await asyncio.wait_for(queue.get(), timeout=5) is None
+        finally:
+            await bus.stop()
+            await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_a_fatal_drain_fails_the_in_flight_task() -> None:
+    """A turn that waits for a dead stream fails cleanly."""
+    scenario = Scenario(agents=AGENTS, default_agent="build", turns=[hold_turn()])
+    async with make_sidecar(scenario) as sidecar:
+        await sidecar.mock.wait_for_stream()
+        send = asyncio.create_task(sidecar.result("SendMessage", {"message": _message("hi")}))
+        try:
+            await _wait_for_task_state(sidecar, "TASK_STATE_WORKING")
+            sidecar.bus.fatal("test drain")
+            task = _task_of(await asyncio.wait_for(send, timeout=30))
+        finally:
+            send.cancel()
+        assert task["status"]["state"] == "TASK_STATE_FAILED"
+        assert "went away" in str(task["status"])

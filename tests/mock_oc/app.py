@@ -64,10 +64,18 @@ class Scenario(BaseModel):
     password: str = "test-password"
     agents: list[dict[str, Any]] = []
     default_agent: str | None = None
-    #: How many ``/api/agent`` calls answer an empty list before the real one.
+    #: How many ``/api/agent`` calls answer the warm-up list before the real one.
     empty_agent_calls: int = 0
+    #: The agents served during the warm-up window - empty by default, the
+    #: built-ins while OpenCode is still merging the configuration.
+    warmup_agents: list[dict[str, Any]] = []
     #: The agents served once the empty warm-up answers are used up.
     agents_after_calls: list[dict[str, Any]] = []
+    #: The agent ids the config document declares.
+    config_agents: list[str] = []
+    #: The agent ids the config document declares as disabled - OpenCode
+    #: removes them from its agent list.
+    disabled_agents: list[str] = []
     models: list[dict[str, Any]] = []
     default_model: dict[str, Any] | None = None
     turns: list[Turn] = []
@@ -273,7 +281,7 @@ def create_mock_app(scenario: Scenario | None = None) -> FastAPI:
             raise UnauthorizedError()
         try:
             decoded = base64.b64decode(token).decode("utf-8")
-        except (ValueError, UnicodeDecodeError):
+        except ValueError, UnicodeDecodeError:
             raise UnauthorizedError() from None
         user, _, password = decoded.partition(":")
         if user != OPENCODE_USER or password != state.scenario.password:
@@ -323,6 +331,10 @@ def create_mock_app(scenario: Scenario | None = None) -> FastAPI:
         if state.agent_calls > state.scenario.empty_agent_calls:
             # The warm-up answers are used up: serve the real list.
             agents = state.scenario.agents_after_calls or state.scenario.agents
+        else:
+            # The pre-merge list: empty by default, the built-ins while
+            # OpenCode loads the configuration.
+            agents = state.scenario.warmup_agents
         # The agent route carries the location next to the enveloped agents.
         return {"location": {"directory": directory}, **_success("agent", agents)}
 
@@ -349,6 +361,11 @@ def create_mock_app(scenario: Scenario | None = None) -> FastAPI:
         info_doc: dict[str, Any] = {}
         if state.scenario.default_agent:
             info_doc["default_agent"] = state.scenario.default_agent
+        agents: dict[str, Any] = {name: {} for name in state.scenario.config_agents}
+        for name in state.scenario.disabled_agents:
+            agents[name] = {"disabled": True}
+        if agents:
+            info_doc["agents"] = agents
         return _success("config", [{"type": "document", "path": "/mock/opencode.json", "info": info_doc}])
 
     @app.post("/api/session")

@@ -112,6 +112,7 @@ async def _agent_list(
     oc: OcClient,
     directory: str,
     *,
+    expected: set[str] | None = None,
     settle: float = 1.0,
     timeout: float = 30.0,
 ) -> list[dict[str, Any]]:
@@ -119,22 +120,38 @@ async def _agent_list(
 
     OpenCode loads its configuration asynchronously: the first answer of
     ``GET /api/agent`` can miss the agents of the config file. The list is
-    therefore polled until two consecutive answers agree.
+    therefore polled until two consecutive answers agree and every agent the
+    configuration declares is in it.
     """
+    wanted = expected or set()
     deadline = time.monotonic() + timeout
     previous: list[tuple[str, str, Any]] | None = None
     while True:
         agents = await oc.agent_list(directory)
         keys = [(str(agent.get("id", "")), str(agent.get("mode", "")), agent.get("hidden")) for agent in agents]
+        missing = wanted - {key[0] for key in keys}
         # An empty list that merely stabilized is not an answer: OpenCode
         # warms its agents up asynchronously and may answer `data: []` twice.
-        if agents and keys == previous:
+        if agents and not missing and keys == previous:
             return agents
         previous = keys
         if time.monotonic() > deadline:
+            if missing:
+                # A partial agent set is worse than none: the client would
+                # find an agent card that answers 404.
+                _fail(f"the OpenCode agent list never showed the configured agents: {', '.join(sorted(missing))}")
             logger.warning("the OpenCode agent list never settled - publishing the last answer")
             return agents
         await asyncio.sleep(settle)
+
+
+async def _declared_agents(oc: OcClient) -> set[str]:
+    """The agent ids the OpenCode configuration declares."""
+    try:
+        return await oc.config_agents()
+    except OcError as exc:
+        logger.warning("cannot read the OpenCode config: %s", exc)
+        return set()
 
 
 async def _prepare(
@@ -152,7 +169,13 @@ async def _prepare(
     version = str(info.get("version", ""))
     _check_version(version)
 
-    agents = await _agent_list(oc, cfg.config.sessions.cwd, settle=agent_settle, timeout=agent_timeout)
+    agents = await _agent_list(
+        oc,
+        cfg.config.sessions.cwd,
+        expected=await _declared_agents(oc),
+        settle=agent_settle,
+        timeout=agent_timeout,
+    )
     selected = _select_agents(agents, cfg.config.agents.patterns)
     if not selected:
         logger.warning("no OpenCode agent matched - serving an empty index")
@@ -180,7 +203,15 @@ async def _prepare(
             input_modes=input_modes,
             output_modes=output_modes,
         )
-        executors[agent_id] = OcAgentExecutor(agent_id, oc, bus, TaskRegistry(), cfg.config)
+        executors[agent_id] = OcAgentExecutor(
+            agent_id,
+            oc,
+            bus,
+            TaskRegistry(),
+            cfg.config,
+            tck_sut=cfg.tck_sut,
+            tck_hold_seconds=cfg.tck_hold_seconds,
+        )
         bus.register_reconciler(executors[agent_id].reconcile)
 
     if cfg.root and len(cards) != 1:
@@ -199,13 +230,14 @@ def serve(
     root: bool = typer.Option(False, "--root", help="Publish a single agent's card and RPC at the root."),
     host: str | None = typer.Option(None, "--host", help="Override the listen host."),
     port: int | None = typer.Option(None, "--port", help="Override the listen port."),
+    public_url: str | None = typer.Option(None, "--public-url", help="Override the advertised agent card URL."),
     api_key: list[str] | None = typer.Option(
         None, "--api-key", help="Inbound bearer key (repeatable, replaces the env list)."
     ),
 ) -> None:
     """Serve the OpenCode agents over the A2A protocol."""
     logging.basicConfig(level=logging.INFO)
-    cfg = load_config(config, root=root, host=host, port=port, api_keys=api_key)
+    cfg = load_config(config, root=root, host=host, port=port, public_url=public_url, api_keys=api_key)
     # The OpenCode client belongs to the event loop that serves the requests:
     # one loop for the probe and the server, so its connection pool stays
     # usable.
@@ -228,7 +260,19 @@ async def _serve(cfg: AppConfig) -> None:
     """Probe OpenCode, build the app and serve it - in one event loop."""
     cards, executors, bus, oc, root_card = await _prepare(cfg)
     application = build_app(cfg, cards, executors, bus, oc, root_card=root_card)
-    await uvicorn.Server(server_config(cfg, application)).serve()
+    server = uvicorn.Server(server_config(cfg, application))
+    fatal: list[str] = []
+
+    def _on_fatal(reason: str) -> None:
+        """The event stream died: shut the server down and fail the process."""
+        fatal.append(reason)
+        server.should_exit = True
+
+    bus.on_fatal = _on_fatal
+    await server.serve()
+    if fatal:
+        # The supervisor contract: a self-exit is a failure of the service.
+        raise SystemExit(1)
 
 
 def main() -> None:

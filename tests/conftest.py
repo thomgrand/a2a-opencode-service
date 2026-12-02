@@ -28,6 +28,7 @@ from a2a_opencode.config import (
     ServerConfig,
     SessionsConfig,
 )
+from a2a_opencode.oc.eventbus import OcEventBus
 from a2a_opencode.server import build_app
 from tests.mock_oc.app import MockOcState, Scenario, create_mock_app
 
@@ -88,6 +89,8 @@ class Sidecar:
     url: str
     client: httpx.AsyncClient
     mock: MockOc
+    #: The event bus of the sidecar - the tests drive its fatal drain.
+    bus: OcEventBus
 
     async def rpc(
         self,
@@ -140,7 +143,7 @@ async def make_sidecar(
             sidecar_app = await build_sidecar(cfg)
             async with serve(sidecar_app) as sidecar_url:
                 async with httpx.AsyncClient(base_url=sidecar_url, timeout=30) as client:
-                    yield Sidecar(url=sidecar_url, client=client, mock=mock)
+                    yield Sidecar(url=sidecar_url, client=client, mock=mock, bus=sidecar_app.state.bus)
 
 
 def make_config(
@@ -156,6 +159,8 @@ def make_config(
     files_dir: str = "",
     files_max_bytes: int = 10485760,
     blocking_timeout_seconds: float = 600.0,
+    tck_sut: bool = False,
+    tck_hold_seconds: float = 4.0,
 ) -> AppConfig:
     """Build the app config of a test sidecar."""
     return AppConfig(
@@ -175,6 +180,8 @@ def make_config(
         ),
         secrets=Secrets(oc_password=SecretStr(password), api_keys=api_keys or []),
         root=root,
+        tck_sut=tck_sut,
+        tck_hold_seconds=tck_hold_seconds,
     )
 
 
@@ -184,4 +191,7 @@ async def build_sidecar(cfg: AppConfig) -> Any:
     # The agent-list deadline is short: a test that publishes no agent at all
     # must not wait for the production timeout.
     cards, executors, bus, oc, root_card = await _prepare(cfg, agent_settle=0.02, agent_timeout=2.0)
-    return build_app(cfg, cards, executors, bus, oc, root_card=root_card)
+    app = build_app(cfg, cards, executors, bus, oc, root_card=root_card)
+    # The tests drive the fatal drain of the bus - the app hands it out.
+    app.state.bus = bus
+    return app
