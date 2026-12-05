@@ -32,7 +32,7 @@ from starlette.responses import JSONResponse, Response
 
 from .cards import ROOT_CARD_PATH, index_payload
 from .config import AppConfig
-from .executor import OcAgentExecutor, sweep_orphaned_files
+from .executor import TERMINAL_STATES, OcAgentExecutor, sweep_orphaned_files
 from .oc.client import OcClient, OcError
 from .oc.eventbus import OcEventBus
 
@@ -119,29 +119,60 @@ def build_app(
     """Assemble the FastAPI application.
 
     Every published agent gets its own request handler and task store, so
-    tasks never leak between agents.
+    tasks never leak between agents or between API keys.
     """
     handlers: dict[str, DefaultRequestHandler] = {}
     for agent_id, card in cards.items():
-        handlers[agent_id] = DefaultRequestHandler(
+        handler = DefaultRequestHandler(
             agent_executor=executors[agent_id],
-            task_store=InMemoryTaskStore(),
+            task_store=cfg.persistence.task_stores[agent_id] if cfg.persistence else InMemoryTaskStore(),
             agent_card=card,
         )
+        # The handler routes cancels through its active-task registry; the
+        # executor parks the bindings it recovers from the database there,
+        # so their cancels reach this sidecar instead of being answered
+        # from the store like a remote replica's. The SDK exposes no
+        # public accessor for the registry.
+        executors[agent_id]._active_tasks = handler._active_task_registry
+        handlers[agent_id] = handler
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
-        # Whatever a crashed run left behind is orphaned by definition: the
-        # task registry is in memory and empty at startup.
-        removed = sweep_orphaned_files(cfg.config)
+        # The boot order: the persisted bindings load first (so the sweep
+        # keeps the task directories of the open turns), boot reconciliation
+        # repairs them against the state OpenCode reports, the retention
+        # prunes the terminal rows a restart recovered, and only then the
+        # event stream starts - the resume consumers registered before it
+        # receive everything the stream delivers.
+        live_task_ids: set[str] = set()
+        if cfg.persistence is not None:
+            await cfg.persistence.initialize()
+            await cfg.persistence.load(executors)
+            live_task_ids = {
+                binding.task_id
+                for executor in executors.values()
+                for binding in executor.registry.all_bindings()
+                if binding.state not in TERMINAL_STATES
+            }
+        removed = sweep_orphaned_files(cfg.config, live_task_ids)
         if removed:
             logger.info("swept %d orphaned task file directories", removed)
+        if cfg.persistence is not None:
+            for executor in executors.values():
+                await executor.reconcile_startup()
+            pruned = await cfg.persistence.prune()
+            if pruned:
+                logger.info("pruned %d terminal tasks past the retention", pruned)
         await bus.start()
         try:
             yield
         finally:
+            for executor in executors.values():
+                await executor.aclose()
             for handler in handlers.values():
                 await handler.aclose()
+            if cfg.persistence is not None:
+                await cfg.persistence.aclose()
             await bus.stop()
             await oc.aclose()
 

@@ -16,7 +16,9 @@ Pass it with `-c/--config`. Every key is optional:
 
 {{ config_schema() }}
 
-The `files` block holds the inline file parts: `files.enabled` turns them on (off by default), `files.max_bytes` caps one file at 10 MiB, `files.dir` says where they are persisted (default `<sessions.cwd>/.a2a-files`). A part with a `url` is refused - the sidecar never fetches one. The files directory is swept at startup: every directory under it belongs to a crashed run, so it is removed before the sidecar serves.
+The `files` block holds the inline file parts: `files.enabled` turns them on (off by default), `files.max_bytes` caps one file at 10 MiB, `files.dir` says where they are persisted (default `<sessions.cwd>/.a2a-files`). A part with a `url` is refused - the sidecar never fetches one. The files directory is swept at startup: every directory under it belongs to a crashed run, so it is removed before the sidecar serves - with `persistence.path` set, the directories of recovered, non-terminal tasks survive the sweep and only the orphans are removed.
+
+The `persistence` block moves the task stores from memory into one SQLite file: `persistence.path` names the file and turns the persistence on, an empty (or missing) path keeps the in-memory behavior of a restart that forgets everything. `persistence.retention_seconds` says how long a terminal task and its binding are kept, in seconds (3 days by default); `0` keeps them forever. Only terminal rows are removed - a running or waiting task survives the retention.
 
 ## Environment variables
 

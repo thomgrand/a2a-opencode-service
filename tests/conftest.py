@@ -5,7 +5,10 @@ app, so no state leaks between tests.
 """
 
 import asyncio
+import base64
 import contextlib
+import inspect
+import json
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,13 +27,15 @@ from a2a_opencode.config import (
     FilesConfig,
     OcConfig,
     PermissionsConfig,
+    PersistenceConfig,
     Secrets,
     ServerConfig,
     SessionsConfig,
 )
 from a2a_opencode.oc.eventbus import OcEventBus
+from a2a_opencode.persistence import build_persistence
 from a2a_opencode.server import build_app
-from tests.mock_oc.app import MockOcState, Scenario, create_mock_app
+from tests.mock_oc.app import OPENCODE_USER, MockOcState, Scenario, create_mock_app, text_turn
 
 #: How long a readiness poll may take before the test gives up.
 READY_TIMEOUT = 10.0
@@ -59,7 +64,12 @@ async def serve(app: Any) -> AsyncIterator[str]:
 async def wait_for(predicate, timeout: float = READY_TIMEOUT) -> None:
     """Poll until ``predicate`` is true; never sleep a fixed amount."""
     deadline = asyncio.get_running_loop().time() + timeout
-    while not predicate():
+    while True:
+        result = predicate()
+        if inspect.isawaitable(result):
+            result = await result
+        if result:
+            return
         if asyncio.get_running_loop().time() > deadline:
             raise TimeoutError("condition not reached in time")
         await asyncio.sleep(0.01)
@@ -80,6 +90,15 @@ class MockOc:
     async def close_streams(self) -> None:
         """End every open event stream."""
         await self.client.post(f"{self.url}/__control/close-streams")
+
+    async def prompt(self, session_id: str, text: str) -> httpx.Response:
+        """POST one prompt directly - what a test does while the sidecar is down."""
+        credentials = base64.b64encode(f"{OPENCODE_USER}:{self.state.scenario.password}".encode()).decode()
+        return await self.client.post(
+            f"/api/session/{session_id}/prompt",
+            json={"text": text},
+            headers={"Authorization": f"Basic {credentials}"},
+        )
 
 
 @dataclass
@@ -124,6 +143,23 @@ class Sidecar:
 
 
 @contextlib.asynccontextmanager
+async def mock_oc(scenario: Scenario) -> AsyncIterator[MockOc]:
+    """Serve a mock OpenCode that outlives the sidecar restarts of a test."""
+    app = create_mock_app(scenario)
+    async with serve(app) as url:
+        async with httpx.AsyncClient(base_url=url, timeout=10) as client:
+            yield MockOc(url=url, state=app.state.oc, client=client)
+
+
+@contextlib.asynccontextmanager
+async def serving(app: Any, mock: MockOc) -> AsyncIterator[Sidecar]:
+    """Serve one sidecar app in front of a running mock OpenCode."""
+    async with serve(app) as url:
+        async with httpx.AsyncClient(base_url=url, timeout=30) as client:
+            yield Sidecar(url=url, client=client, mock=mock, bus=app.state.bus)
+
+
+@contextlib.asynccontextmanager
 async def make_sidecar(
     scenario: Scenario | None = None,
     *,
@@ -161,6 +197,8 @@ def make_config(
     blocking_timeout_seconds: float = 600.0,
     tck_sut: bool = False,
     tck_hold_seconds: float = 4.0,
+    persistence_path: Path | None = None,
+    retention_seconds: int = 259200,
 ) -> AppConfig:
     """Build the app config of a test sidecar."""
     return AppConfig(
@@ -177,9 +215,15 @@ def make_config(
             compat=CompatConfig(v03=True),
             oc=OcConfig(url=oc_url),
             files=FilesConfig(enabled=files_enabled, dir=files_dir, max_bytes=files_max_bytes),
+            persistence=PersistenceConfig(
+                path=str(persistence_path) if persistence_path is not None else "",
+                retention_seconds=retention_seconds,
+            ),
         ),
         secrets=Secrets(oc_password=SecretStr(password), api_keys=api_keys or []),
         root=root,
+        # The same persistence ``load_config`` would build for the path.
+        persistence=build_persistence(str(persistence_path), retention_seconds) if persistence_path is not None else None,
         tck_sut=tck_sut,
         tck_hold_seconds=tck_hold_seconds,
     )
@@ -195,3 +239,152 @@ async def build_sidecar(cfg: AppConfig) -> Any:
     # The tests drive the fatal drain of the bus - the app hands it out.
     app.state.bus = bus
     return app
+
+
+async def restart_sidecar(cfg: AppConfig, current_app: Any) -> Any:
+    """Build the successor app of a restart against the same mock OpenCode.
+
+    The first app must be shut down before this is called - exiting its
+    ``serve()`` block runs the lifespan shutdown, which cancels the resume
+    consumers and disposes the engine while the SQLite file stays. The second
+    app gets a fresh config (and with it a fresh engine) for the same file.
+    """
+    assert cfg.persistence is not None, "a restart test needs a persistence_path"
+    assert cfg.config.persistence.path, "a restart test needs a persistence_path"
+    del current_app  # the shutdown of the served app is the caller's exit of serve()
+    return await build_sidecar(
+        make_config(
+            cfg.config.oc.url or "",
+            password=cfg.secrets.oc_password.get_secret_value(),
+            api_keys=cfg.secrets.api_keys,
+            root=cfg.root,
+            permissions_mode=cfg.config.permissions.mode,
+            patterns=cfg.config.agents.patterns,
+            cwd=Path(cfg.config.sessions.cwd),
+            files_enabled=cfg.config.files.enabled,
+            files_dir=cfg.config.files.dir,
+            files_max_bytes=cfg.config.files.max_bytes,
+            blocking_timeout_seconds=cfg.config.server.blocking_timeout_seconds,
+            tck_sut=cfg.tck_sut,
+            tck_hold_seconds=cfg.tck_hold_seconds,
+            persistence_path=Path(cfg.config.persistence.path),
+            retention_seconds=cfg.config.persistence.retention_seconds,
+        )
+    )
+
+
+# -- shared A2A test helpers --------------------------------------------------
+
+
+def _scenario(**kwargs: Any) -> Scenario:
+    """The standard two-agent scenario of the integration tests."""
+    defaults: dict[str, Any] = {
+        "agents": [
+            {"id": "build", "name": "Build", "description": "The build agent", "mode": "all"},
+            {"id": "plan", "name": "Plan", "description": "The plan agent", "mode": "all"},
+        ],
+        "default_agent": "build",
+        "turns": [text_turn()],
+    }
+    defaults.update(kwargs)
+    return Scenario(**defaults)
+
+
+def _message(text: str, *, task_id: str | None = None, context_id: str | None = None) -> dict[str, Any]:
+    """A user message; ``task_id``/``context_id`` continue an existing task."""
+    message: dict[str, Any] = {
+        "role": "ROLE_USER",
+        "parts": [{"text": text}],
+        "messageId": "msg-client-1",
+    }
+    if task_id:
+        message["taskId"] = task_id
+    if context_id:
+        message["contextId"] = context_id
+    return message
+
+
+def _task_of(result: dict[str, Any]) -> dict[str, Any]:
+    """The task of a SendMessage result (the SDK wraps it in ``task``)."""
+    if "task" in result:
+        return result["task"]
+    return result
+
+
+def _bearer(key: str) -> dict[str, str]:
+    """The auth headers of one API key."""
+    return {"Authorization": f"Bearer {key}"}
+
+
+def _status_text(task: dict[str, Any]) -> str:
+    """The text of the final status message of a task."""
+    parts = (task.get("status") or {}).get("message", {}).get("parts") or []
+    return "\n".join(part.get("text", "") for part in parts)
+
+
+#: The event kinds of the A2A v1.0 streaming envelope.
+_STREAM_KINDS = {
+    "task": "task",
+    "statusUpdate": "status-update",
+    "artifactUpdate": "artifact-update",
+    "message": "message",
+}
+
+
+def _kind(event: dict[str, Any]) -> str:
+    """The kind of a streamed A2A event."""
+    result = event.get("result") or {}
+    for key, name in _STREAM_KINDS.items():
+        if key in result:
+            return name
+    return ""
+
+
+async def _wait_for_task_state(sidecar: Sidecar, task_id: str, state: str, timeout: float = 20.0) -> dict[str, Any]:
+    """Poll ``GetTask`` until the task reached ``state``."""
+    task: dict[str, Any] = {}
+
+    async def _poll() -> bool:
+        nonlocal task
+        task = await sidecar.result("GetTask", {"id": task_id})
+        return (task.get("status") or {}).get("state") == state
+
+    await wait_for(_poll, timeout=timeout)
+    return task
+
+
+async def _start_a_held_task(sidecar: Sidecar, *, headers: dict[str, str] | None = None) -> tuple[str, asyncio.Task]:
+    """Start a turn that never terminates.
+
+    Returns the task id and the reader task that keeps the event stream
+    open - the caller closes it.
+    """
+    payload = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "SendStreamingMessage",
+        "params": {"message": _message("hold")},
+    }
+    found: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+
+    async def _read() -> None:
+        request_headers = {"A2A-Version": "1.0"}
+        if headers:
+            request_headers.update(headers)
+        async with sidecar.client.stream(
+            "POST",
+            "/a2a/build/",
+            json=payload,
+            headers=request_headers,
+        ) as response:
+            assert response.status_code == 200
+            async for line in response.aiter_lines():
+                if not line.startswith("data:"):
+                    continue
+                event = json.loads(line[len("data:") :])
+                if _kind(event) == "status-update" and not found.done():
+                    found.set_result(event["result"]["statusUpdate"]["taskId"])
+
+    reader = asyncio.create_task(_read())
+    task_id = await asyncio.wait_for(found, timeout=15)
+    return task_id, reader

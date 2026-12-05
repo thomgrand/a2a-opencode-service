@@ -13,17 +13,20 @@ import time
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from a2a.helpers.proto_helpers import new_data_part, new_text_part
 from a2a.server.agent_execution.agent_executor import AgentExecutor
 from a2a.server.agent_execution.context import RequestContext
 from a2a.server.events.event_queue import EventQueue
+from a2a.server.tasks.task_manager import TaskManager
+from a2a.server.tasks.task_store import TaskStore
 from a2a.server.tasks.task_updater import TaskUpdater
 from a2a.types import (
     ContentTypeNotSupportedError,
     InvalidParamsError,
     Message,
+    Role,
     Task,
     TaskNotFoundError,
     TaskState,
@@ -33,19 +36,16 @@ from a2a.types import (
 from google.protobuf.json_format import MessageToDict
 from pydantic import BaseModel, ConfigDict
 
+if TYPE_CHECKING:
+    from a2a.server.agent_execution.active_task_registry import ActiveTaskRegistry
+
 from .config import Config
 from .oc.client import SESSION_TIME_UNIT_MS, OcClient, OcError
 from .oc.eventbus import OcEventBus
-from .registry import TaskBinding, TaskRegistry, TaskStateValue
+from .persistence import Persistence, _StoreEventQueue
+from .registry import TERMINAL_STATES, TaskBinding, TaskRegistry, TaskStateValue
 
 logger = logging.getLogger(__name__)
-
-TERMINAL_STATES = {
-    TaskState.TASK_STATE_COMPLETED,
-    TaskState.TASK_STATE_CANCELED,
-    TaskState.TASK_STATE_FAILED,
-    TaskState.TASK_STATE_REJECTED,
-}
 
 #: The directory the persisted files live in, relative to the session cwd.
 FILES_DIR_NAME = ".a2a-files"
@@ -72,6 +72,14 @@ _DECISION_KEYWORDS = {
     "allow-always": "always",
     "reject": "reject",
     "deny": "reject",
+}
+
+#: How the outcome of a turn maps to an A2A state - the same table the live
+#: path applies to the session events.
+_OUTCOME_STATES = {
+    "succeeded": TaskState.TASK_STATE_COMPLETED,
+    "failed": TaskState.TASK_STATE_FAILED,
+    "interrupted": TaskState.TASK_STATE_CANCELED,
 }
 
 
@@ -318,12 +326,23 @@ class OcAgentExecutor(AgentExecutor):
         *,
         tck_sut: bool = False,
         tck_hold_seconds: float = 4.0,
+        store: TaskStore | None = None,
+        persistence: Persistence | None = None,
     ) -> None:
         self.agent_id = agent_id
         self.oc = oc
         self.bus = bus
         self.registry = registry
         self.cfg = cfg
+        #: The durable task store - set only when persistence is on.
+        self.store = store
+        self._persistence = persistence
+        #: The SDK's per-agent active-task registry - injected by the server
+        #: after the request handler exists. Recovered bindings get a parked
+        #: entry there so their cancels route through this executor.
+        self._active_tasks: ActiveTaskRegistry | None = None
+        #: The background consumers of resumed turns.
+        self._resume_tasks: set[asyncio.Task[None]] = set()
         #: The scripted TCK scenarios - only there in a conformance run. The
         #: module is imported inside the branch: a production process never
         #: loads the conformance code.
@@ -345,6 +364,10 @@ class OcAgentExecutor(AgentExecutor):
 
         updater = TaskUpdater(event_queue=event_queue, task_id=task_id, context_id=context_id)
 
+        # The caller the task belongs to: the scope the SDK's task store and
+        # the context binding are keyed by.
+        owner = context.call_context.user.user_name
+
         # The scripted scenarios bypass OpenCode entirely: they answer with
         # canned updates and never touch the registry. A follow-up on an open
         # scripted task belongs to the scenario too - its message id is its own.
@@ -358,11 +381,11 @@ class OcAgentExecutor(AgentExecutor):
         # The SDK stamps a task id on every message, so only the task the
         # store knows tells a new task from a referenced one.
         current_task = context.current_task
-        binding = self.registry.find(task_id) if current_task is not None else None
+        binding = self.registry.find(task_id, owner) if current_task is not None else None
         action = decide_action(message, current_task, binding)
 
         if action is Action.NEW_TASK:
-            await self._start_new_task(context, updater, task_id, context_id)
+            await self._start_new_task(context, updater, task_id, context_id, owner)
             return
         if action is Action.RESUME_PERMISSION:
             assert binding is not None
@@ -374,6 +397,7 @@ class OcAgentExecutor(AgentExecutor):
     async def cancel(self, context: RequestContext, event_queue: EventQueue) -> None:
         """Cancel a running or queued turn."""
         task_id = str(context.task_id or "")
+        owner = context.call_context.user.user_name
         updater = TaskUpdater(
             event_queue=event_queue,
             task_id=task_id,
@@ -383,7 +407,7 @@ class OcAgentExecutor(AgentExecutor):
         if self._tck is not None and await self._tck.cancel(task_id, updater):
             return
         try:
-            binding = self.registry.get(task_id)
+            binding = self.registry.get(task_id, owner)
         except KeyError:
             raise TaskNotFoundError(f"Task {task_id} not found") from None
 
@@ -391,8 +415,9 @@ class OcAgentExecutor(AgentExecutor):
         if not interrupted and binding.inbox_id:
             await self.oc.inbox_cancel(binding.session_id, binding.inbox_id)
         await updater.cancel()
-        self.registry.set_state(task_id, TaskState.TASK_STATE_CANCELED)
+        await self.registry.set_state(task_id, TaskState.TASK_STATE_CANCELED)
         self._cleanup_files(task_id)
+        await self._prune()
 
     # -- turn implementations ----------------------------------------------
 
@@ -402,6 +427,7 @@ class OcAgentExecutor(AgentExecutor):
         updater: TaskUpdater,
         task_id: str,
         context_id: str,
+        owner: str,
     ) -> None:
         """Publish a new task and send its first prompt."""
         message = context.message
@@ -419,12 +445,15 @@ class OcAgentExecutor(AgentExecutor):
         await updater.submit()
 
         try:
-            session_id = self.registry.context_session(context_id)
+            # A context id of another caller resolves to nothing here - a
+            # fresh session is created silently. An error would tell the
+            # caller that the context id exists under another key.
+            session_id = self.registry.context_session(owner, context_id)
             if session_id is None:
                 session = await self.oc.session_create(directory=self.cfg.sessions.cwd, agent=self.agent_id)
                 session_id = str(session["id"])
-                self.registry.bind_context(context_id, session_id)
-            binding = self.registry.create(task_id, session_id, self.agent_id, context_id)
+                self.registry.bind_context(owner, context_id, session_id)
+            binding = await self.registry.create(task_id, session_id, self.agent_id, context_id, owner)
             queue = self.bus.subscribe(session_id)
             try:
                 item = await self.oc.prompt(
@@ -434,7 +463,7 @@ class OcAgentExecutor(AgentExecutor):
                     metadata={"a2a_task_id": task_id},
                     files=files or None,
                 )
-                self.registry.set_inbox(task_id, str(item["id"]))
+                await self.registry.set_inbox(task_id, str(item["id"]))
                 await self._consume(binding, queue, updater)
             finally:
                 self.bus.unsubscribe(session_id, queue)
@@ -452,8 +481,12 @@ class OcAgentExecutor(AgentExecutor):
     ) -> None:
         """Answer a pending permission request and continue the turn."""
         decision, note = parse_permission_decision(message)
-        self.registry.set_state(binding.task_id, TaskState.TASK_STATE_WORKING)
+        await self.registry.set_state(binding.task_id, TaskState.TASK_STATE_WORKING)
         await updater.start_work()
+        # The reply can end the turn on its own: the queue must be in place
+        # before it, or the terminal event falls into the gap between the
+        # reply and the subscribe.
+        queue = self.bus.subscribe(binding.session_id)
         try:
             try:
                 await self.oc.permission_reply(
@@ -466,13 +499,10 @@ class OcAgentExecutor(AgentExecutor):
                 logger.warning("OpenCode permission reply failed: %s", exc)
                 await _fail_turn(updater, str(exc))
                 return
-            self.registry.clear_permission(binding.task_id)
-            queue = self.bus.subscribe(binding.session_id)
-            try:
-                await self._consume(binding, queue, updater)
-            finally:
-                self.bus.unsubscribe(binding.session_id, queue)
+            await self.registry.clear_permission(binding.task_id)
+            await self._consume(binding, queue, updater)
         finally:
+            self.bus.unsubscribe(binding.session_id, queue)
             self._cleanup_files(binding.task_id)
 
     async def _continue_task(self, message: Message, updater: TaskUpdater, binding: TaskBinding) -> None:
@@ -487,7 +517,7 @@ class OcAgentExecutor(AgentExecutor):
                 metadata={"a2a_task_id": binding.task_id},
                 files=files or None,
             )
-            self.registry.set_inbox(binding.task_id, str(item["id"]))
+            await self.registry.set_inbox(binding.task_id, str(item["id"]))
             await self._consume(binding, queue, updater)
         except OcError as exc:
             logger.warning("OpenCode call failed: %s", exc)
@@ -569,15 +599,22 @@ class OcAgentExecutor(AgentExecutor):
             except OcError as exc:
                 logger.warning("cannot interrupt the OpenCode session: %s", exc)
             await _fail_turn(updater, "the turn timed out")
-            self.registry.set_state(binding.task_id, TaskState.TASK_STATE_FAILED)
+            await self.registry.set_state(binding.task_id, TaskState.TASK_STATE_FAILED)
             self.registry.clear_active(binding.task_id)
+            await self._prune()
             return
         if not finished:
             # The queue closed under the turn: the event stream is gone.
             logger.warning("the OpenCode event stream of task %s went away", binding.task_id)
             await _fail_turn(updater, "the OpenCode event stream went away")
-            self.registry.set_state(binding.task_id, TaskState.TASK_STATE_FAILED)
+            await self.registry.set_state(binding.task_id, TaskState.TASK_STATE_FAILED)
             self.registry.clear_active(binding.task_id)
+            await self._prune()
+
+    async def _prune(self) -> None:
+        """Run the retention after a terminal transition."""
+        if self._persistence is not None:
+            await self._persistence.prune()
 
     async def _consume_events(
         self,
@@ -620,9 +657,9 @@ class OcAgentExecutor(AgentExecutor):
         task_id = binding.task_id
         if update.op == OP_ACTIVATE:
             self.registry.activate(task_id)
-            binding.delivered_at = time.time()
+            await self.registry.set_delivered(task_id, time.time())
             if binding.state != TaskState.TASK_STATE_WORKING:
-                self.registry.set_state(task_id, TaskState.TASK_STATE_WORKING)
+                await self.registry.set_state(task_id, TaskState.TASK_STATE_WORKING)
                 await updater.start_work()
             return False
 
@@ -661,18 +698,19 @@ class OcAgentExecutor(AgentExecutor):
                 await updater.failed(message)
             else:
                 await updater.cancel(message)
-            self.registry.set_state(task_id, state)
+            await self.registry.set_state(task_id, state)
             self.registry.clear_active(task_id)
+            await self._prune()
             return True
 
         if update.op == OP_PERMISSION_ASKED:
-            self.registry.set_permission(task_id, update.request_id)
+            await self.registry.set_permission(task_id, update.request_id)
             if self.cfg.permissions.mode == "deny":
                 await self.oc.permission_reply(binding.session_id, update.request_id, "reject")
                 return False
             message = updater.new_agent_message(parts=[new_text_part(update.text)])
             await updater.requires_input(message)
-            self.registry.set_state(task_id, TaskState.TASK_STATE_INPUT_REQUIRED)
+            await self.registry.set_state(task_id, TaskState.TASK_STATE_INPUT_REQUIRED)
             return True
 
         return False
@@ -729,6 +767,195 @@ class OcAgentExecutor(AgentExecutor):
             )
             break
 
+    # -- boot reconciliation and the resume consumer ------------------------
+
+    async def reconcile_startup(self) -> None:
+        """Repair the recovered bindings against the state OpenCode reports.
+
+        One observation per non-terminal binding - nothing is re-sent, nothing
+        interrupted, nothing discarded. The binding becomes what its turn
+        became while the sidecar was down: terminal with the recovered final
+        text, permission-pending, or still running under a background consumer.
+        """
+        if self.store is None or self._persistence is None:
+            return
+        for binding in self.registry.all_bindings():
+            if binding.state in TERMINAL_STATES:
+                continue
+            try:
+                session = await self.oc.session_get(binding.session_id)
+                requests = await self.oc.permission_list(binding.session_id)
+            except OcError as exc:
+                # Nothing is observed, so nothing is decided - the reconnect
+                # reconciler retries on every (re)connect of the stream.
+                logger.warning("startup observation of task %s failed: %s", binding.task_id, exc)
+                continue
+            idle = (session.get("time") or {}).get("idle")
+            finished = (
+                binding.delivered_at is not None
+                and idle is not None
+                and float(idle) > binding.delivered_at * SESSION_TIME_UNIT_MS
+            )
+            if requests:
+                await self._restore_permission(binding, requests[0])
+            elif finished:
+                await self._synthesize_completion(binding)
+            else:
+                await self.resume(binding)
+
+    async def _synthesize_completion(self, binding: TaskBinding) -> None:
+        """Write the outcome of a turn that finished during the outage."""
+        assert self.store is not None and self._persistence is not None
+        text, outcome = await self._final_turn_text(binding.session_id)
+        state = _OUTCOME_STATES.get(outcome)
+        if state is None:
+            # The history holds no terminal marker: a success would invent a
+            # verdict. The binding stays non-terminal for the reconciler.
+            logger.warning("task %s ended without a terminal marker in the history", binding.task_id)
+            return
+        ctx = self._persistence.owner_context(binding.owner)
+        task = await self.store.get(binding.task_id, ctx)
+        if task is None:
+            # The task row was pruned - the binding follows it into the
+            # terminal state without a task.
+            logger.warning("task %s has no task row - marking the binding terminal", binding.task_id)
+            await self.registry.set_state(binding.task_id, state)
+            return
+        task.status.state = state
+        task.status.message.CopyFrom(
+            Message(
+                role=Role.ROLE_AGENT,
+                task_id=binding.task_id,
+                context_id=binding.context_id,
+                message_id=f"recovered-{binding.task_id}",
+                parts=[new_text_part(text)],
+            )
+        )
+        task.status.timestamp.FromDatetime(datetime.now(timezone.utc))
+        await self.store.save(task, ctx)
+        await self.registry.set_state(binding.task_id, state)
+
+    async def _final_turn_text(self, session_id: str) -> tuple[str, str]:
+        """The final assistant text of the last turn and how it ended.
+
+        The newest-first message tail is walked down to the newest ``user``
+        item: the first ``assistant`` item above it is the turn's answer, the
+        newest ``idle`` item carries its outcome. ``unknown`` means the
+        history holds no terminal marker - the caller must not guess one.
+        """
+        messages = await self.oc.session_messages(session_id, limit=100)
+        outcome = "unknown"
+        for message in messages:
+            if message.get("type") == "idle":
+                value = str(message.get("outcome", ""))
+                if value in _OUTCOME_STATES:
+                    outcome = value
+                break
+        text = ""
+        for message in messages:
+            if message.get("type") == "user":
+                break
+            if message.get("type") != "assistant":
+                continue
+            text = "".join(str(part.get("text", "")) for part in message.get("content") or [] if part.get("type") == "text")
+            # An errored assistant message is a failure signal the idle
+            # marker may not carry.
+            if outcome not in ("failed", "interrupted") and (message.get("finish") == "error" or message.get("error")):
+                outcome = "failed"
+            break
+        return text, outcome
+
+    async def _restore_permission(self, binding: TaskBinding, request: dict[str, Any]) -> None:
+        """Restore a permission request that outlived the restart."""
+        assert self.store is not None and self._persistence is not None
+        ctx = self._persistence.owner_context(binding.owner)
+        task = await self.store.get(binding.task_id, ctx)
+        if task is not None:
+            task.status.state = TaskState.TASK_STATE_INPUT_REQUIRED
+            task.status.message.CopyFrom(
+                Message(
+                    role=Role.ROLE_AGENT,
+                    task_id=binding.task_id,
+                    context_id=binding.context_id,
+                    message_id=f"recovered-permission-{binding.task_id}",
+                    parts=[new_text_part(str(request.get("message") or ""))],
+                )
+            )
+            task.status.timestamp.FromDatetime(datetime.now(timezone.utc))
+            await self.store.save(task, ctx)
+        await self.registry.set_permission(binding.task_id, str(request.get("id", "")))
+        await self.registry.set_state(binding.task_id, TaskState.TASK_STATE_INPUT_REQUIRED)
+        # No consumer: the client's decision starts the existing resume flow.
+        self.registry.activate(binding.task_id)
+        await self._register_active_task(binding)
+
+    async def _register_active_task(self, binding: TaskBinding) -> None:
+        """Park an active-task entry for a recovered binding.
+
+        The SDK's request handler routes CancelTask through its per-agent
+        active-task registry. Without an entry a recovered binding looks like
+        a remote replica: the handler writes CANCELED itself and never calls
+        this executor, so OpenCode keeps running. A parked entry is inert -
+        no request is ever enqueued into it - it only routes a later cancel
+        through the executor, with the canceller's own context.
+        """
+        if self._active_tasks is None:
+            return
+        assert self._persistence is not None
+        try:
+            await self._active_tasks.get_or_create(
+                binding.task_id,
+                call_context=self._persistence.owner_context(binding.owner),
+                context_id=binding.context_id,
+            )
+        except (TaskNotFoundError, UnsupportedOperationError) as exc:
+            # The task row is gone or terminal: nothing to route a cancel
+            # to, and the boot must not fail over it.
+            logger.warning("cannot route cancels of task %s: %s", binding.task_id, exc)
+
+    async def resume(self, binding: TaskBinding) -> None:
+        """Watch the session of a still-running turn, with no client attached.
+
+        The queue is registered before the bus starts its stream; the events
+        of the remaining turn stream into the store through their own task
+        manager, so ``tasks/get`` sees the true state without a consumer.
+        """
+        assert self.store is not None and self._persistence is not None
+        await self._register_active_task(binding)
+        queue = self.bus.subscribe(binding.session_id)
+        manager = TaskManager(
+            task_store=self.store,
+            context=self._persistence.owner_context(binding.owner),
+            task_id=binding.task_id,
+            context_id=binding.context_id,
+            initial_message=None,
+        )
+        updater = TaskUpdater(
+            event_queue=_StoreEventQueue(manager),
+            task_id=binding.task_id,
+            context_id=binding.context_id,
+        )
+        self.registry.activate(binding.task_id)
+        self._resume_tasks.add(asyncio.create_task(self._resume_loop(binding, queue, updater)))
+
+    async def _resume_loop(self, binding: TaskBinding, queue: asyncio.Queue, updater: TaskUpdater) -> None:
+        """Consume the remaining events of a resumed turn into the store."""
+        try:
+            # Not _consume: the blocking timeout guards a client that waits -
+            # a background mirror may run as long as the turn runs.
+            await self._consume_events(binding, queue, updater)
+        except Exception:
+            logger.exception("the resume consumer of task %s failed", binding.task_id)
+        finally:
+            self.bus.unsubscribe(binding.session_id, queue)
+
+    async def aclose(self) -> None:
+        """Stop the resume consumers of a shutting-down sidecar."""
+        for task in self._resume_tasks:
+            task.cancel()
+        await asyncio.gather(*self._resume_tasks, return_exceptions=True)
+        self._resume_tasks.clear()
+
 
 def _message_text(message: Message) -> str:
     """The text of a message, joined with newlines."""
@@ -743,19 +970,24 @@ def files_base_dir(cfg: Config) -> Path:
     return Path(cfg.sessions.cwd) / FILES_DIR_NAME
 
 
-def sweep_orphaned_files(cfg: Config) -> int:
-    """Remove every task directory the files dir holds; return the count.
+def sweep_orphaned_files(cfg: Config, live_task_ids: set[str]) -> int:
+    """Remove the task directories no live binding owns; return the count.
 
-    At startup nothing on disk is owned any more - the task registry lives
-    in memory and is empty - so whatever is there is what a crashed run left
-    behind. A directory that cannot be removed is left alone: it must not
-    block the startup.
+    A directory is named after the hash of its task id. With persistence on,
+    the bindings recovered from the database still own theirs - a non-terminal
+    binding may hold the files of an open turn. Everything else - and with
+    persistence off, everything - is what a crashed run left behind. A
+    directory that cannot be removed is left alone: it must not block the
+    startup.
     """
     base = files_base_dir(cfg)
     if not base.is_dir():
         return 0
+    live = {hashlib.sha256(task_id.encode("utf-8")).hexdigest()[:16] for task_id in live_task_ids}
     removed = 0
     for child in base.iterdir():
+        if child.name in live:
+            continue
         shutil.rmtree(child, ignore_errors=True)
         if not child.exists():
             removed += 1

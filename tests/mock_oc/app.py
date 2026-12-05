@@ -84,6 +84,10 @@ class Scenario(BaseModel):
     heartbeats: bool = True
     #: The error the interrupt route answers with, when set.
     interrupt_error: dict[str, Any] | None = None
+    #: The ``outcome`` a session-idle history item reports.
+    message_outcome: Literal["succeeded", "failed", "interrupted"] = "succeeded"
+    #: Whether an idle event appends a ``Session.Message.Idle`` history item.
+    idle_message: bool = True
 
 
 DEFAULT_AGENT = {
@@ -175,6 +179,8 @@ class MockOcState:
         self.scenario = scenario
         self.subscribers: set[asyncio.Queue] = set()
         self.sessions: dict[str, dict[str, Any]] = {}
+        #: The per-session message history, appended oldest-first.
+        self.messages: dict[str, list[dict[str, Any]]] = {}
         self.prompts: list[dict[str, Any]] = []
         self.permission_replies: list[dict[str, Any]] = []
         self.interrupts: list[str] = []
@@ -187,6 +193,8 @@ class MockOcState:
         self.agent_calls = 0
         #: The directories the model routes were asked for.
         self.model_requests: list[str] = []
+        #: The query parameters of every message-history request.
+        self.message_requests: list[dict[str, str]] = []
         self._counter = 0
 
     # -- helpers -----------------------------------------------------------
@@ -297,6 +305,8 @@ def create_mock_app(scenario: Scenario | None = None) -> FastAPI:
         state.interrupts.clear()
         state.inbox_cancels.clear()
         state.permission_requests.clear()
+        state.messages.clear()
+        state.message_requests.clear()
         state.agent_calls = 0
         return {"ok": True}
 
@@ -402,6 +412,18 @@ def create_mock_app(scenario: Scenario | None = None) -> FastAPI:
             session = {**session, "time": {**session["time"], "idle": state.scenario.session_idle}}
         return _success("session_item", session)
 
+    @app.get("/api/session/{session_id}/message")
+    async def session_messages(request: Request, session_id: str, order: str = "desc", limit: int = 100) -> dict[str, Any]:
+        """The message history of a session - newest-first by default."""
+        check_auth(request)
+        # The wire test pins the parameters the sidecar sends.
+        state.message_requests.append(dict(request.query_params))
+        items = list(state.messages.get(session_id, []))
+        if order != "asc":
+            items.reverse()
+        items = items[:limit]
+        return {"data": items, "cursor": {"previous": None, "next": None}}
+
     @app.post("/api/session/{session_id}/prompt")
     async def prompt(request: Request, session_id: str, body: dict[str, Any]) -> Any:
         """Accept a prompt and replay the scripted turn."""
@@ -435,6 +457,14 @@ def create_mock_app(scenario: Scenario | None = None) -> FastAPI:
             "payload": {"text": body.get("text", "")},
             "delivery": body.get("delivery", "queue"),
         }
+        state.messages.setdefault(session_id, []).append(
+            {
+                "id": state.next_id("msg"),
+                "type": "user",
+                "time": {"created": int(time.time() * SESSION_TIME_UNIT_MS)},
+                "text": str(body.get("text", "")),
+            }
+        )
         asyncio.create_task(_replay(state, turn, session_id, inbox_id))
         return _success("prompt", item)
 
@@ -535,6 +565,34 @@ async def _replay(state: MockOcState, turn: Turn, session_id: str, inbox_id: str
                     "message": data.get("message"),
                 }
             state.emit(envelope)
+            created = int(envelope["created"])
+            if envelope["type"] == "session.text.ended":
+                item: dict[str, Any] = {
+                    "id": state.next_id("msg"),
+                    "type": "assistant",
+                    "time": {"created": created},
+                    "agent": "build",
+                    "model": {},
+                    "content": [{"type": "text", "text": str(data.get("text", ""))}],
+                }
+                if data.get("finish") is not None:
+                    item["finish"] = data["finish"]
+                if data.get("error") is not None:
+                    item["error"] = data["error"]
+                state.messages.setdefault(session_id, []).append(item)
+            elif envelope["type"] == "session.idle":
+                if state.scenario.idle_message:
+                    state.messages.setdefault(session_id, []).append(
+                        {
+                            "id": state.next_id("msg"),
+                            "type": "idle",
+                            "time": {"created": created},
+                            "outcome": state.scenario.message_outcome,
+                        }
+                    )
+                # OpenCode stamps the session record even without a history item.
+                if session_id in state.sessions:
+                    state.sessions[session_id]["time"]["idle"] = created
         if step.wait == "permission":
             event = state.permission_events.setdefault(session_id, asyncio.Event())
             await event.wait()

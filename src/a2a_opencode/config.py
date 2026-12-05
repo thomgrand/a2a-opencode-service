@@ -16,6 +16,8 @@ from typing import Annotated, Any, Literal, NoReturn
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 
+from .persistence import Persistence, build_persistence
+
 #: Any yaml key matching this pattern is refused - secrets belong in the environment.
 SECRET_KEY_RE = re.compile(r"(?i)(password|secret|token|key)")
 
@@ -88,6 +90,28 @@ class FilesConfig(BaseModel):
     ] = ""
 
 
+class PersistenceConfig(BaseModel):
+    """The SQLite persistence of the task stores.
+
+    An empty ``path`` keeps everything in memory - the behavior of a sidecar
+    without this section.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    path: Annotated[
+        str,
+        Field(description="The SQLite file that persists the tasks and their bindings. Empty keeps everything in memory."),
+    ] = ""
+    retention_seconds: Annotated[
+        int,
+        Field(
+            ge=0,
+            description="How long a terminal task and its binding are kept, in seconds. `0` keeps them forever.",
+        ),
+    ] = 259200
+
+
 class SessionsConfig(BaseModel):
     """Where OpenCode runs the sessions.
 
@@ -156,6 +180,10 @@ class Config(BaseModel):
     compat: Annotated[CompatConfig, Field(description="The protocol compatibility switches.")] = CompatConfig()
     oc: Annotated[OcConfig, Field(description="The OpenCode upstream.")] = OcConfig()
     files: Annotated[FilesConfig, Field(description="The inline file parts the sidecar accepts.")] = FilesConfig()
+    persistence: Annotated[
+        PersistenceConfig,
+        Field(description="The SQLite persistence of the task stores."),
+    ] = PersistenceConfig()
 
 
 class Secrets(BaseModel):
@@ -175,6 +203,8 @@ class AppConfig(BaseModel):
     config: Config
     secrets: Secrets
     root: bool = False
+    #: The SQLite persistence - set only when ``persistence.path`` names a file.
+    persistence: Persistence | None = None
     #: The TLS certificate/key pair - environment-only, never from the yaml.
     tls_certfile: str | None = None
     tls_keyfile: str | None = None
@@ -338,6 +368,7 @@ def load_config(
 
     cwd = _resolve_cwd(config.sessions.cwd or str(Path.cwd()))
     config.sessions.cwd = cwd
+    persistence = _resolve_persistence(config.persistence)
     tls_certfile, tls_keyfile = _resolve_tls()
     if not config.server.public_url:
         scheme = "https" if tls_certfile else "http"
@@ -352,8 +383,21 @@ def load_config(
         config=config,
         secrets=secrets,
         root=root,
+        persistence=persistence,
         tls_certfile=tls_certfile,
         tls_keyfile=tls_keyfile,
         tck_sut=tck_sut,
         tck_hold_seconds=tck_hold_seconds,
     )
+
+
+def _resolve_persistence(raw: PersistenceConfig) -> Persistence | None:
+    """Resolve the persistence of a config - ``None`` keeps it in memory."""
+    if not raw.path:
+        return None
+    resolved = Path(raw.path).expanduser().resolve()
+    try:
+        resolved.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        _fail(f"persistence.path {raw.path!r} cannot be used: {exc}")
+    return build_persistence(str(resolved), raw.retention_seconds)

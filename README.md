@@ -73,7 +73,7 @@ For clients that stay in Python, [examples/e2e_client.py](https://github.com/tho
 
 ## Isolation
 
-The sidecar is an isolation boundary by construction: no OpenCode route is proxied wholesale and no agent or configuration write route is ever called, so a client only sees the six A2A operations of the agent it addresses. Every agent has its own task store, and every inbound API key has its own task scope - a task of one key is invisible to another.
+The sidecar is an isolation boundary by construction: no OpenCode route is proxied wholesale and no agent or configuration write route is ever called, so a client only sees the six A2A operations of the agent it addresses. Every agent has its own task store and every inbound API key has its own task scope - a task of one key is invisible to another, and conversation continuation is owner-scoped with it: a `contextId` presented by the wrong key starts a fresh OpenCode session instead of resolving to another caller's.
 <!-- --8<-- [end:home] -->
 
 ## Configuration
@@ -86,12 +86,12 @@ The yaml file (`-c/--config`) holds the non-secret settings, the environment hol
 
 ## Known limitations
 
-- Everything is in memory: a restart loses the tasks and the session mapping.
+- Tasks and their session mapping live in memory by default; `persistence.path` moves them into one SQLite file that survives a restart - a turn that finished during the outage is recovered with its final answer, a pending permission is restored, and a turn still running streams to completion. The incremental events of the outage are gone for good, and `tasks/resubscribe` after a restart yields the stored snapshot and then only future in-memory events.
 - The published agent set is frozen at startup - `agent.updated` and `config.updated` are subscribed but dropped, a restart picks up the changes.
 - One OpenCode server per sidecar; no aggregation of several.
 - No push notifications, no extended card, no JWS signing, no REST or gRPC binding.
 - A blocking turn fails after `server.blocking_timeout_seconds` (10 minutes by default).
-- File parts are inline `raw` only and are off by default. A `url` part is refused. The uploaded files are removed when the turn ends - a restart sweeps whatever a crash left behind.
+- File parts are inline `raw` only and are off by default. A `url` part is refused. The uploaded files are removed when the turn ends - a restart sweeps whatever a crash left behind, except the directories of tasks recovered through `persistence.path`.
 
 ## Contributing
 

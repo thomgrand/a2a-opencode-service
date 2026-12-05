@@ -34,3 +34,8 @@ compat:
 #   enabled:
 #   max_bytes:
 #   dir:
+
+# The SQLite persistence of the task stores.
+# persistence:
+#   path:
+#   retention_seconds:

@@ -197,6 +197,22 @@ async def test_a_text_file_part_reaches_the_model(client: httpx.AsyncClient) -> 
         },
     )
     task = result["task"]
+    if task["status"]["state"] == "TASK_STATE_INPUT_REQUIRED":
+        # The model may read the file with a shell command; the demo config
+        # asks for shell permissions, so answer the ask and resume the task.
+        resumed = await _rpc(
+            client,
+            "SendMessage",
+            {
+                "message": {
+                    "role": "ROLE_USER",
+                    "messageId": "msg-e2e-2",
+                    "taskId": task["id"],
+                    "parts": [{"data": {"decision": "allow-once"}}],
+                }
+            },
+        )
+        task = resumed["task"]
     assert task["status"]["state"] == "TASK_STATE_COMPLETED"
     reply = _reply_text(task)
     assert "banana" in reply.lower(), reply

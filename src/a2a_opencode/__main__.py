@@ -14,6 +14,8 @@ from typing import Any, NoReturn
 
 import typer
 import uvicorn
+from a2a.server.owner_resolver import resolve_user_scope
+from a2a.server.tasks import DatabaseTaskStore
 from a2a.types import AgentCard
 
 from .cards import FALLBACK_MODES, build_card, resolve_modes
@@ -203,12 +205,25 @@ async def _prepare(
             input_modes=input_modes,
             output_modes=output_modes,
         )
+        # With persistence every agent shares the engine but keeps its own
+        # store; the owner resolver prefixes the agent so a task of one agent
+        # is invisible through another's endpoint.
+        registry = TaskRegistry(cfg.persistence.bindings) if cfg.persistence else TaskRegistry()
+        store: DatabaseTaskStore | None = None
+        if cfg.persistence is not None:
+            store = DatabaseTaskStore(
+                cfg.persistence.engine,
+                owner_resolver=lambda ctx, a=agent_id: f"{a}:{resolve_user_scope(ctx)}",
+            )
+            cfg.persistence.task_stores[agent_id] = store
         executors[agent_id] = OcAgentExecutor(
             agent_id,
             oc,
             bus,
-            TaskRegistry(),
+            registry,
             cfg.config,
+            store=store,
+            persistence=cfg.persistence,
             tck_sut=cfg.tck_sut,
             tck_hold_seconds=cfg.tck_hold_seconds,
         )

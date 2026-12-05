@@ -136,6 +136,20 @@ class OcClient:
         """``GET /api/session/{id}``."""
         return await self._request("GET", f"/api/session/{quote(session_id, safe='')}")
 
+    async def session_messages(self, session_id: str, *, limit: int = 100) -> list[dict[str, Any]]:
+        """``GET /api/session/{id}/message`` - the session history, newest first.
+
+        One newest-first page is enough for the walk-to-last-user extraction:
+        the spec forbids combining ``cursor`` with ``order``, so the cursor
+        the response carries is never followed.
+        """
+        payload = await self._request(
+            "GET",
+            f"/api/session/{quote(session_id, safe='')}/message",
+            params={"order": "desc", "limit": str(limit)},
+        )
+        return list(payload or [])
+
     async def prompt(
         self,
         session_id: str,
