@@ -202,6 +202,7 @@ async def _prepare(
             auth_enabled=auth_enabled,
             v03_compat=cfg.config.compat.v03,
             server_version=version,
+            push_enabled=cfg.config.push.enabled,
             input_modes=input_modes,
             output_modes=output_modes,
         )

@@ -964,10 +964,16 @@ def _message_text(message: Message) -> str:
 
 
 def files_base_dir(cfg: Config) -> Path:
-    """The directory the persisted task files live in."""
-    if cfg.files.dir:
-        return Path(cfg.files.dir)
-    return Path(cfg.sessions.cwd) / FILES_DIR_NAME
+    """The directory the persisted task files live in.
+
+    A relative path is read below the directory the sidecar runs in; an
+    absolute path is used as it is. The result is absolute - the file uris
+    the clients get need one.
+    """
+    directory = Path(cfg.files.dir or FILES_DIR_NAME)
+    if directory.is_absolute():
+        return directory
+    return Path.cwd() / directory
 
 
 def sweep_orphaned_files(cfg: Config, live_task_ids: set[str]) -> int:

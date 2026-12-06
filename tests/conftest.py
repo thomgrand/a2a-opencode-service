@@ -28,6 +28,7 @@ from a2a_opencode.config import (
     OcConfig,
     PermissionsConfig,
     PersistenceConfig,
+    PushConfig,
     Secrets,
     ServerConfig,
     SessionsConfig,
@@ -199,6 +200,8 @@ def make_config(
     tck_hold_seconds: float = 4.0,
     persistence_path: Path | None = None,
     retention_seconds: int = 259200,
+    push_enabled: bool = False,
+    push_allow_targets: list[str] | None = None,
 ) -> AppConfig:
     """Build the app config of a test sidecar."""
     return AppConfig(
@@ -216,9 +219,10 @@ def make_config(
             oc=OcConfig(url=oc_url),
             files=FilesConfig(enabled=files_enabled, dir=files_dir, max_bytes=files_max_bytes),
             persistence=PersistenceConfig(
-                path=str(persistence_path) if persistence_path is not None else "",
+                path=str(persistence_path) if persistence_path is not None else None,
                 retention_seconds=retention_seconds,
             ),
+            push=PushConfig(enabled=push_enabled, allow_targets=push_allow_targets or []),
         ),
         secrets=Secrets(oc_password=SecretStr(password), api_keys=api_keys or []),
         root=root,
@@ -250,7 +254,8 @@ async def restart_sidecar(cfg: AppConfig, current_app: Any) -> Any:
     app gets a fresh config (and with it a fresh engine) for the same file.
     """
     assert cfg.persistence is not None, "a restart test needs a persistence_path"
-    assert cfg.config.persistence.path, "a restart test needs a persistence_path"
+    persistence_path = cfg.config.persistence.path
+    assert persistence_path, "a restart test needs a persistence_path"
     del current_app  # the shutdown of the served app is the caller's exit of serve()
     return await build_sidecar(
         make_config(
@@ -267,8 +272,10 @@ async def restart_sidecar(cfg: AppConfig, current_app: Any) -> Any:
             blocking_timeout_seconds=cfg.config.server.blocking_timeout_seconds,
             tck_sut=cfg.tck_sut,
             tck_hold_seconds=cfg.tck_hold_seconds,
-            persistence_path=Path(cfg.config.persistence.path),
+            persistence_path=Path(persistence_path),
             retention_seconds=cfg.config.persistence.retention_seconds,
+            push_enabled=cfg.config.push.enabled,
+            push_allow_targets=cfg.config.push.allow_targets,
         )
     )
 

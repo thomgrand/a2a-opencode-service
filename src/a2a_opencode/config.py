@@ -76,8 +76,7 @@ class ServerConfig(BaseModel):
 class FilesConfig(BaseModel):
     """The inline file parts the sidecar accepts.
 
-    ``dir`` is empty until the executor resolves it to
-    ``<sessions.cwd>/.a2a-files``.
+    A relative ``dir`` is read below the directory the sidecar runs in.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -86,23 +85,25 @@ class FilesConfig(BaseModel):
     max_bytes: Annotated[int, Field(gt=0, description="The size cap of one file part (10 MiB).")] = 10485760
     dir: Annotated[
         str,
-        Field(description="Where the uploaded files are persisted. Defaults to `<sessions.cwd>/.a2a-files`."),
-    ] = ""
+        Field(
+            description="Where the uploaded files are persisted. A relative path is read below the directory the sidecar runs in; the default is `.a2a-files`."
+        ),
+    ] = ".a2a-files"
 
 
 class PersistenceConfig(BaseModel):
     """The SQLite persistence of the task stores.
 
-    An empty ``path`` keeps everything in memory - the behavior of a sidecar
+    An unset ``path`` keeps everything in memory - the behavior of a sidecar
     without this section.
     """
 
     model_config = ConfigDict(extra="forbid")
 
     path: Annotated[
-        str,
-        Field(description="The SQLite file that persists the tasks and their bindings. Empty keeps everything in memory."),
-    ] = ""
+        str | None,
+        Field(description="The SQLite file that persists the tasks and their bindings. Unset keeps everything in memory."),
+    ] = None
     retention_seconds: Annotated[
         int,
         Field(
@@ -115,16 +116,16 @@ class PersistenceConfig(BaseModel):
 class SessionsConfig(BaseModel):
     """Where OpenCode runs the sessions.
 
-    ``cwd`` is empty until :func:`load_config` resolves it to an existing
-    absolute directory.
+    ``cwd`` defaults to the working directory of the process;
+    :func:`load_config` resolves it to an existing absolute directory.
     """
 
     model_config = ConfigDict(extra="forbid")
 
     cwd: Annotated[
         str,
-        Field(description="The working directory of the sessions. Defaults to the working directory of the process."),
-    ] = ""
+        Field(description="The working directory of the sessions. Defaults to `.` - the working directory of the process."),
+    ] = "."
 
 
 class AgentsConfig(BaseModel):
@@ -160,6 +161,27 @@ class CompatConfig(BaseModel):
     ] = True
 
 
+class PushConfig(BaseModel):
+    """The outbound task push notifications.
+
+    The webhooks are off by default: an outbound call is a surface of its
+    own, so it is turned on deliberately and the reachable hosts are named.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: Annotated[
+        bool,
+        Field(description="Advertise pushNotifications and send task webhooks; off by default."),
+    ] = False
+    allow_targets: Annotated[
+        list[str],
+        Field(
+            description="Exact webhook hostnames allowed without SSRF screening; empty delegates every URL to the SDK validator."
+        ),
+    ] = []
+
+
 class OcConfig(BaseModel):
     """The OpenCode upstream."""
 
@@ -184,6 +206,10 @@ class Config(BaseModel):
         PersistenceConfig,
         Field(description="The SQLite persistence of the task stores."),
     ] = PersistenceConfig()
+    push: Annotated[
+        PushConfig,
+        Field(description="Outbound task push notifications (off by default)."),
+    ] = PushConfig()
 
 
 class Secrets(BaseModel):

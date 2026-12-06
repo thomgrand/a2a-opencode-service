@@ -6,9 +6,12 @@ OpenCode agent, the agent index, the root card and the health probe.
 
 import hashlib
 import logging
+from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import Any
+from urllib.parse import urlparse
 
+import httpx
 from a2a.auth.user import User
 from a2a.server.request_handlers import DefaultRequestHandler
 from a2a.server.request_handlers.response_helpers import agent_card_to_dict
@@ -16,9 +19,13 @@ from a2a.server.routes import (
     add_a2a_routes_to_fastapi,
     create_agent_card_routes,
     create_jsonrpc_routes,
+    create_rest_routes,
 )
 from a2a.server.tasks import InMemoryTaskStore
+from a2a.server.tasks.base_push_notification_sender import BasePushNotificationSender
+from a2a.server.tasks.inmemory_push_notification_config_store import InMemoryPushNotificationConfigStore
 from a2a.types import AgentCard
+from a2a.utils.push_url_validator import validate_push_notification_url
 from fastapi import FastAPI
 from starlette.authentication import (
     AuthCredentials,
@@ -29,6 +36,7 @@ from starlette.authentication import (
 from starlette.middleware.authentication import AuthenticationMiddleware
 from starlette.requests import HTTPConnection
 from starlette.responses import JSONResponse, Response
+from starlette.routing import Route
 
 from .cards import ROOT_CARD_PATH, index_payload
 from .config import AppConfig
@@ -45,6 +53,35 @@ AGENT_RPC_PREFIX = "/a2a"
 #: (the card changes rarely - the agent set is frozen at startup) and the
 #: ETag of the route makes a revalidation cheap.
 CARD_CACHE_CONTROL = "public, max-age=300"
+
+
+def make_push_url_validator(allow_targets: frozenset[str]) -> Callable[[str], Awaitable[bool]]:
+    """The push-URL policy of the sidecar: the allowlist first, then the SDK.
+
+    The allowlist holds exact, lowercased hostnames - no wildcards, ports or
+    paths. An allowlisted host is accepted without the DNS screening the SDK
+    does (a host like ``host.docker.internal`` resolves to a private address
+    the SDK would refuse). Every other URL is screened by the SDK validator.
+
+    The callable never raises: the request handler does not catch a raising
+    validator, so an error would become a 500 instead of a refused config.
+    """
+
+    async def validate(url: str) -> bool:
+        try:
+            parsed = urlparse(url)
+            _ = parsed.port  # ValueError on a malformed port
+            host = (parsed.hostname or "").lower()
+        except Exception:  # fail closed; never raise into _reject_unsafe_push_url
+            return False
+        if parsed.scheme in ("http", "https") and host in allow_targets:
+            return True
+        try:
+            return await validate_push_notification_url(url)
+        except Exception:  # a non-OSError (e.g. IDNA/UnicodeError) must not become a 500
+            return False
+
+    return validate
 
 
 class ApiKeyUser(User, BaseUser):
@@ -78,16 +115,29 @@ class ApiKeyUser(User, BaseUser):
 
 
 class ApiKeyBackend(AuthenticationBackend):
-    """Bearer-key backend protecting the JSON-RPC routes only."""
+    """Bearer-key backend protecting the A2A routes.
 
-    def __init__(self, keys: list[str], protected: set[tuple[str, str]]) -> None:
+    The JSON-RPC endpoints are protected as exact ``(method, path)`` pairs,
+    the REST endpoints as the path prefixes their routes are mounted under.
+    Everything else - the cards, the index and the health probe - stays
+    public.
+    """
+
+    def __init__(
+        self,
+        keys: list[str],
+        protected: set[tuple[str, str]],
+        protected_prefixes: frozenset[str] = frozenset(),
+    ) -> None:
         self._keys = set(keys)
         self._protected = protected
+        self._protected_prefixes = protected_prefixes
 
     async def authenticate(self, conn: HTTPConnection) -> tuple[AuthCredentials, BaseUser] | None:
         """Authenticate a request, or raise for a protected route."""
         method = str(conn.scope.get("method", ""))
-        if (method, conn.url.path) not in self._protected:
+        path = conn.url.path
+        if (method, path) not in self._protected and not any(path.startswith(prefix) for prefix in self._protected_prefixes):
             return None
         scheme, _, token = conn.headers.get("authorization", "").partition(" ")
         if scheme.lower() != "bearer" or not token.strip():
@@ -122,11 +172,39 @@ def build_app(
     tasks never leak between agents or between API keys.
     """
     handlers: dict[str, DefaultRequestHandler] = {}
+    rest_routes: list[Route] = []
+    protected_prefixes: set[str] = set()
+    # The push components are app-wide: one HTTP client and one URL policy
+    # for every agent. They exist only when push is on.
+    push_client: httpx.AsyncClient | None = None
+    push_validator: Callable[[str], Awaitable[bool]] | None = None
+    if cfg.config.push.enabled:
+        push_client = httpx.AsyncClient(
+            timeout=httpx.Timeout(connect=2.0, read=5.0, write=5.0, pool=2.0),
+            # A redirect is not followed to an unvalidated url.
+            follow_redirects=False,
+        )
+        push_validator = make_push_url_validator(frozenset(t.lower() for t in cfg.config.push.allow_targets))
     for agent_id, card in cards.items():
+        # One push config store per agent, shared by its handler and its
+        # sender. The store is the gate of the push-config methods: without
+        # one they refuse the request.
+        push_store: InMemoryPushNotificationConfigStore | None = None
+        push_sender: BasePushNotificationSender | None = None
+        if push_client is not None and push_validator is not None:
+            push_store = InMemoryPushNotificationConfigStore()
+            push_sender = BasePushNotificationSender(
+                push_client,
+                push_store,
+                push_url_validator=push_validator,
+            )
         handler = DefaultRequestHandler(
             agent_executor=executors[agent_id],
             task_store=cfg.persistence.task_stores[agent_id] if cfg.persistence else InMemoryTaskStore(),
             agent_card=card,
+            push_config_store=push_store,
+            push_sender=push_sender,
+            push_url_validator=push_validator,
         )
         # The handler routes cancels through its active-task registry; the
         # executor parks the bindings it recovers from the database there,
@@ -135,6 +213,16 @@ def build_app(
         # public accessor for the registry.
         executors[agent_id]._active_tasks = handler._active_task_registry
         handlers[agent_id] = handler
+        # The REST routes of this agent live under its mount prefix (the
+        # root layout mounts them at the root). The SDK's trailing
+        # ``/{tenant}`` mount is dropped: it would register a second,
+        # unprotected copy of every route under an arbitrary prefix.
+        prefix = "" if cfg.root else f"{AGENT_RPC_PREFIX}/{agent_id}"
+        for route in create_rest_routes(handler, path_prefix=prefix, enable_v0_3_compat=False):
+            if not isinstance(route, Route):
+                continue
+            rest_routes.append(route)
+            protected_prefixes.add(route.path.split("{", 1)[0])
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -171,6 +259,10 @@ def build_app(
                 await executor.aclose()
             for handler in handlers.values():
                 await handler.aclose()
+            # The push client belongs to the app, not to a sender: the
+            # sender has no close of its own.
+            if push_client is not None:
+                await push_client.aclose()
             if cfg.persistence is not None:
                 await cfg.persistence.aclose()
             await bus.stop()
@@ -214,7 +306,12 @@ def build_app(
             )
             protected.add(("POST", rpc_url))
 
-    add_a2a_routes_to_fastapi(app, agent_card_routes=card_routes, jsonrpc_routes=rpc_routes)
+    add_a2a_routes_to_fastapi(
+        app,
+        agent_card_routes=card_routes,
+        jsonrpc_routes=rpc_routes,
+        rest_routes=rest_routes,
+    )
 
     public_url = cfg.config.server.public_url or ""
 
@@ -253,7 +350,7 @@ def build_app(
     if cfg.secrets.api_keys:
         app.add_middleware(
             AuthenticationMiddleware,
-            backend=ApiKeyBackend(cfg.secrets.api_keys, protected),
+            backend=ApiKeyBackend(cfg.secrets.api_keys, protected, frozenset(protected_prefixes)),
             on_error=_unauthorized,
         )
 

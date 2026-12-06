@@ -107,6 +107,7 @@ def build_card(
     auth_enabled: bool,
     v03_compat: bool,
     server_version: str,
+    push_enabled: bool = False,
     input_modes: list[str] | None = None,
     output_modes: list[str] | None = None,
 ) -> AgentCard:
@@ -115,6 +116,14 @@ def build_card(
     ``agent_path`` is the mount path of the agent without a trailing slash
     (e.g. ``/a2a/build``); the builder appends the RPC path itself. In the
     root layout the agent is mounted at the root, so ``agent_path`` is empty.
+
+    The card carries the JSON-RPC and the HTTP+JSON binding of the 1.0
+    protocol - the sidecar serves both. Only the push capability depends on
+    the configuration.
+
+    The JSON-RPC interface url keeps the trailing slash of the RPC path; the
+    REST interface url has none, so a client that appends the REST path to
+    it does not build a double slash.
     """
     agent_id = str(agent.get("id", ""))
     name = str(agent.get("name") or agent_id)
@@ -126,7 +135,15 @@ def build_card(
             protocol_binding="JSONRPC",
             protocol_version="1.0",
             url=f"{public_url}{agent_path}/",
-        )
+        ),
+        AgentInterface(
+            protocol_binding="HTTP+JSON",
+            protocol_version="1.0",
+            # No trailing slash: a REST client that appends the path to the
+            # interface url (the common join) would otherwise request
+            # "<prefix>//message:send", which no route matches.
+            url=f"{public_url}{agent_path}",
+        ),
     ]
     if v03_compat:
         interfaces.append(
@@ -141,7 +158,11 @@ def build_card(
         name=name,
         description=description,
         version=server_version,
-        capabilities=AgentCapabilities(streaming=True, push_notifications=False, extended_agent_card=False),
+        capabilities=AgentCapabilities(
+            streaming=True,
+            push_notifications=push_enabled,
+            extended_agent_card=False,
+        ),
         default_input_modes=list(input_modes) if input_modes else list(FALLBACK_MODES),
         default_output_modes=list(output_modes) if output_modes else list(FALLBACK_MODES),
         skills=[

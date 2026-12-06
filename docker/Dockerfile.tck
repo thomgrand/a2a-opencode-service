@@ -1,0 +1,7 @@
+# The conformance image: the e2e image plus the conformance config.
+#
+# The deployment image stays free of conformance material - the CI builds
+# this image on top of it (see scripts/e2e/run_e2e.py). The base image name
+# is the IMAGE constant of that script.
+FROM a2a-opencode:e2e
+COPY docker/tck.yaml /etc/a2a-opencode/tck.yaml

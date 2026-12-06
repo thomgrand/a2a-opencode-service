@@ -1,21 +1,24 @@
 # The core knobs - every other key is optional and stays commented out.
+# The active values are the defaults; the commented values are examples.
 # The schema table in the docs says what the keys mean.
 
 # Where the sidecar listens.
 server:
   host: 127.0.0.1
   port: 8080
-  # public_url:
-  # blocking_timeout_seconds:
+  # public_url: http://127.0.0.1:8080
+  # blocking_timeout_seconds: 600
 
-# Where OpenCode runs the sessions.
+# Where OpenCode runs the sessions - "." is where the sidecar is started.
 sessions:
-  cwd: ""
+  cwd: "."
 
-# Which OpenCode agents are published.
+# Which OpenCode agents are published - ids or names, fnmatch globs.
 agents:
   patterns:
     - "*"
+    # - "build"
+    # - "review-*"
 
 # How tool permission requests are handled.
 permissions:
@@ -25,17 +28,23 @@ permissions:
 compat:
   v03: true
 
-# The OpenCode upstream.
+# The OpenCode upstream - the OC_URL / OPENCODE_PASSWORD pair wins.
 # oc:
-#   url:
+#   url: http://127.0.0.1:4096
 
 # The inline file parts the sidecar accepts.
 # files:
-#   enabled:
-#   max_bytes:
-#   dir:
+#   enabled: true
+#   max_bytes: 10485760
+#   dir: .a2a-files
 
 # The SQLite persistence of the task stores.
 # persistence:
-#   path:
-#   retention_seconds:
+#   path: a2a-tasks.sqlite3
+#   retention_seconds: 259200
+
+# Outbound push notifications (off by default).
+# The allowlisted webhook hosts skip the SSRF screening - bare hostnames.
+# push:
+#   enabled: true
+#   allow_targets: [localhost]

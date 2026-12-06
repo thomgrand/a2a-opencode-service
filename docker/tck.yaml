@@ -1,0 +1,15 @@
+# The sidecar config of the TCK run.
+#
+# The file lives in the conformance image (docker/Dockerfile.tck), not in the
+# deployment image. The file parts are enabled here so the TCK can exercise
+# them; the library default is off. Push is on only for the TCK: its webhook
+# receiver runs on the host, so only host.docker.internal is reachable -
+# localhost and 127.0.0.1 are container-local. The demo image keeps
+# sidecar.yaml without push: no keys means unauthenticated host-scoped
+# outbound webhooks.
+files:
+  enabled: true
+push:
+  enabled: true
+  allow_targets:
+    - host.docker.internal

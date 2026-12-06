@@ -56,14 +56,14 @@ def _yaml_leaves(node: dict[str, Any], prefix: str = "") -> dict[str, Any]:
     return leaves
 
 
-def _commented_keys(text: str) -> set[str]:
-    """The dotted key paths of the commented-out keys of the example.
+def _commented_keys(text: str) -> dict[str, str]:
+    """The dotted key paths of the commented-out keys of the example, with their values.
 
     A commented key keeps the indentation it would have in the yaml, so the
     path is rebuilt from the comment prefixes. The section headers of a
     commented block are dropped - only the leaves are keys of the schema.
     """
-    paths: set[str] = set()
+    paths: dict[str, str] = {}
     stack: list[tuple[int, str]] = []
     for line in text.splitlines():
         stripped = line.lstrip()
@@ -76,16 +76,16 @@ def _commented_keys(text: str) -> set[str]:
             content = body.strip()
         else:
             content = stripped
-        match = re.match(r"([a-z_]+):", content)
+        match = re.match(r"([a-z_]+):(.*)", content)
         if match is None:
             continue
         key = match.group(1)
         while stack and stack[-1][0] >= indent:
             stack.pop()
         if commented:
-            paths.add(".".join([name for _, name in stack] + [key]))
+            paths[".".join([name for _, name in stack] + [key])] = match.group(2).strip()
         stack.append((indent, key))
-    return {path for path in paths if not any(other.startswith(f"{path}.") for other in paths)}
+    return {path: value for path, value in paths.items() if not any(other.startswith(f"{path}.") for other in paths)}
 
 
 def _env_names(source: Path) -> set[str]:
@@ -118,7 +118,7 @@ def test_the_example_config_names_every_key() -> None:
     """The example names every key of the schema - active or commented."""
     text = EXAMPLE_CONFIG.read_text(encoding="utf-8")
     active = set(_yaml_leaves(yaml.safe_load(text)))
-    commented = _commented_keys(text)
+    commented = set(_commented_keys(text))
     schema = _schema_keys(Config)
     assert active | commented == schema, (
         f"not in the example: {sorted(schema - active - commented)}; not in the schema: {sorted((active | commented) - schema)}"
@@ -127,9 +127,14 @@ def test_the_example_config_names_every_key() -> None:
 
 
 def test_the_example_config_passes_no_null() -> None:
-    """The example passes no null - an optional key is commented out."""
-    data = yaml.safe_load(EXAMPLE_CONFIG.read_text(encoding="utf-8"))
-    assert None not in _yaml_leaves(data).values()
+    """The example carries no empty value - a commented key shows an example."""
+    text = EXAMPLE_CONFIG.read_text(encoding="utf-8")
+    data = yaml.safe_load(text)
+    active = _yaml_leaves(data)
+    assert None not in active.values()
+    assert not [key for key, value in active.items() if value == ""]
+    empty = [path for path, value in _commented_keys(text).items() if not value]
+    assert not empty, f"commented keys without a value: {empty}"
 
 
 def test_the_example_config_validates() -> None:

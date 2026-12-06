@@ -3,7 +3,7 @@
 <!-- --8<-- [start:home] -->
 <a href='https://ko-fi.com/R6R71PUJ22' target='_blank'><img height='36' style='border:0px;height:36px;' src='https://storage.ko-fi.com/cdn/kofi6.png?v=6' border='0' alt='Buy Me a Coffee at ko-fi.com' /></a>
 
-An [A2A](https://a2a-protocol.org) sidecar for [OpenCode V2](https://opencode.ai): it publishes the agents of a running OpenCode server over JSON-RPC and SSE, so any A2A client can talk to them. The client never sees OpenCode.
+An [A2A](https://a2a-protocol.org) sidecar for [OpenCode V2](https://opencode.ai): it publishes the agents of a running OpenCode server over the JSON-RPC binding (with SSE streaming) and the `HTTP+JSON` REST binding, so any A2A client can talk to them. The client never sees OpenCode.
 
 ## Requirements
 
@@ -34,7 +34,7 @@ docker build -t a2a-opencode .
 docker run --rm -p 8080:8080 -e OPENROUTER_API_KEY a2a-opencode
 ```
 
-The entrypoint starts OpenCode on `127.0.0.1:4096`, waits for its API and then runs the sidecar on `0.0.0.0:8080`. `OPENCODE_PASSWORD` is generated when it is not set. The agent cards advertise the address the client can reach: set `A2A_PUBLIC_URL` to it, otherwise the card points at the container's own port.
+The entrypoint starts OpenCode on `127.0.0.1:4096`, waits for its API and then runs the sidecar on `0.0.0.0:8080`. `OPENCODE_PASSWORD` is generated when it is not set. The agent cards advertise the address the client can reach: set `A2A_PUBLIC_URL` to it, otherwise the card points at the container's own port. The sidecar reads the demo config of the image; `A2A_CONFIG` points it at another file.
 
 ## Talk to it
 
@@ -73,12 +73,12 @@ For clients that stay in Python, [examples/e2e_client.py](https://github.com/tho
 
 ## Isolation
 
-The sidecar is an isolation boundary by construction: no OpenCode route is proxied wholesale and no agent or configuration write route is ever called, so a client only sees the six A2A operations of the agent it addresses. Every agent has its own task store and every inbound API key has its own task scope - a task of one key is invisible to another, and conversation continuation is owner-scoped with it: a `contextId` presented by the wrong key starts a fresh OpenCode session instead of resolving to another caller's.
+The sidecar is an isolation boundary by construction: no OpenCode route is proxied wholesale and no agent or configuration write route is ever called, so a client only sees the A2A operations of the agent it addresses. Every agent has its own task store and every inbound API key has its own task scope - a task of one key is invisible to another, and conversation continuation is owner-scoped with it: a `contextId` presented by the wrong key starts a fresh OpenCode session instead of resolving to another caller's.
 <!-- --8<-- [end:home] -->
 
 ## Configuration
 
-The yaml file (`-c/--config`) holds the non-secret settings, the environment holds the secrets. [config.example.yaml](config.example.yaml) carries every key with its default.
+The yaml file (`-c/--config`) holds the non-secret settings, the environment holds the secrets. [config.example.yaml](config.example.yaml) carries every key - the active block is the default config, the commented keys show an example value.
 
 - [Configuration](docs/configuration.md) - the config file, the environment variables, the permission modes.
 - [TLS](docs/tls.md) - the HTTPS listener, a self-signed certificate and a proxy for a real one.
@@ -89,7 +89,7 @@ The yaml file (`-c/--config`) holds the non-secret settings, the environment hol
 - Tasks and their session mapping live in memory by default; `persistence.path` moves them into one SQLite file that survives a restart - a turn that finished during the outage is recovered with its final answer, a pending permission is restored, and a turn still running streams to completion. The incremental events of the outage are gone for good, and `tasks/resubscribe` after a restart yields the stored snapshot and then only future in-memory events.
 - The published agent set is frozen at startup - `agent.updated` and `config.updated` are subscribed but dropped, a restart picks up the changes.
 - One OpenCode server per sidecar; no aggregation of several.
-- No push notifications, no extended card, no JWS signing, no REST or gRPC binding.
+- The `HTTP+JSON` REST binding is always served; gRPC is not offered. Push notifications are off by default (`push.enabled` gates them, `push.allow_targets` names the webhook hosts that skip the SSRF screening). When on, the delivery is best-effort - one POST per task event, no retry - and `tasks/get` stays authoritative. The push configs live in memory - a restart forgets them. No extended card, no JWS signing.
 - A blocking turn fails after `server.blocking_timeout_seconds` (10 minutes by default).
 - File parts are inline `raw` only and are off by default. A `url` part is refused. The uploaded files are removed when the turn ends - a restart sweeps whatever a crash left behind, except the directories of tasks recovered through `persistence.path`.
 

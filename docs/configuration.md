@@ -16,9 +16,11 @@ Pass it with `-c/--config`. Every key is optional:
 
 {{ config_schema() }}
 
-The `files` block holds the inline file parts: `files.enabled` turns them on (off by default), `files.max_bytes` caps one file at 10 MiB, `files.dir` says where they are persisted (default `<sessions.cwd>/.a2a-files`). A part with a `url` is refused - the sidecar never fetches one. The files directory is swept at startup: every directory under it belongs to a crashed run, so it is removed before the sidecar serves - with `persistence.path` set, the directories of recovered, non-terminal tasks survive the sweep and only the orphans are removed.
+The `files` block holds the inline file parts: `files.enabled` turns them on (off by default), `files.max_bytes` caps one file at 10 MiB, `files.dir` says where they are persisted (default `.a2a-files`, a relative path is read below the directory the sidecar runs in). A part with a `url` is refused - the sidecar never fetches one. The files directory is swept at startup: every directory under it belongs to a crashed run, so it is removed before the sidecar serves - with `persistence.path` set, the directories of recovered, non-terminal tasks survive the sweep and only the orphans are removed.
 
-The `persistence` block moves the task stores from memory into one SQLite file: `persistence.path` names the file and turns the persistence on, an empty (or missing) path keeps the in-memory behavior of a restart that forgets everything. `persistence.retention_seconds` says how long a terminal task and its binding are kept, in seconds (3 days by default); `0` keeps them forever. Only terminal rows are removed - a running or waiting task survives the retention.
+The `persistence` block moves the task stores from memory into one SQLite file: `persistence.path` names the file and turns the persistence on, an unset (or empty) path keeps the in-memory behavior of a restart that forgets everything. `persistence.retention_seconds` says how long a terminal task and its binding are kept, in seconds (3 days by default); `0` keeps them forever. Only terminal rows are removed - a running or waiting task survives the retention.
+
+The `push` block turns the outbound task webhooks on: `push.enabled` sends one POST per task event, `push.allow_targets` names the webhook hosts that skip the SSRF screening (bare hostnames - no scheme, no port, no path). Every other URL is screened against the SDK's SSRF rules. The delivery is best-effort: there is no retry and no queue, so `tasks/get` stays authoritative. The token of a `taskPushNotificationConfig` is echoed to the webhook as the `X-A2A-Notification-Token` header.
 
 ## Environment variables
 

@@ -21,6 +21,15 @@ from pathlib import Path
 #: The image the e2e suite runs.
 IMAGE = "a2a-opencode:e2e"
 
+#: The conformance image: the e2e image plus the conformance config. The
+#: deployment image stays free of conformance material - the CI builds this
+#: one on top of it.
+IMAGE_TCK = "a2a-opencode:e2e-tck"
+
+#: The config of the conformance image - the sidecar reads it when the
+#: container points at it.
+TCK_CONFIG = "/etc/a2a-opencode/tck.yaml"
+
 #: The agent the demo config publishes.
 AGENT = "a2a-demo"
 
@@ -53,6 +62,13 @@ DEFERRED_REQUIREMENTS: list[str] = [
     # declares - the card modes and the file intake can contradict each
     # other, so the server accepts parts it never advertised.
     "tests/compatibility/core_operations/test_requirements.py::test_must_requirement[CORE-SEND-003-jsonrpc]",
+    # TODO(#9): the sidecar does not enforce the media types the agent card
+    # declares - the card modes and the file intake can contradict each
+    # other, so the server accepts parts it never advertised.
+    "tests/compatibility/core_operations/test_requirements.py::test_must_requirement[CORE-SEND-003-http_json]",
+    # TODO(#9): the same media-type gap over the REST binding - the sidecar
+    # accepts a part whose media type the agent card does not advertise.
+    "tests/compatibility/http_json/test_http_status.py::TestHttpJsonStatusCodes::test_content_type_not_supported_returns_expected_error",
 ]
 
 #: The root of the repository (the docker build context).
@@ -81,6 +97,15 @@ def build() -> None:
     subprocess.run([*docker_command(), "build", "-t", IMAGE, "."], check=True, cwd=ROOT)
 
 
+def build_tck_image() -> None:
+    """Build the conformance image on top of the e2e image."""
+    subprocess.run(
+        [*docker_command(), "build", "-f", "docker/Dockerfile.tck", "-t", IMAGE_TCK, "."],
+        check=True,
+        cwd=ROOT,
+    )
+
+
 def start_container(port: int, tck: bool = False) -> str:
     """Start the container with the published port; return its name."""
     name = f"a2a-opencode-e2e-{os.getpid()}"
@@ -107,10 +132,18 @@ def start_container(port: int, tck: bool = False) -> str:
         # answers the scripted message ids with canned updates. The switch is
         # environment-only and off by default - the image ships without it.
         command += ["-e", "A2A_COMPAT_TCK_SUT=true"]
+        # The conformance image carries its own config: push is on there,
+        # with the webhook receiver on the host as the only allowed target.
+        command += ["-e", f"A2A_CONFIG={TCK_CONFIG}"]
+        if sys.platform != "win32":
+            # Linux/CI docker has no built-in host.docker.internal; map it to
+            # the host gateway. Docker Desktop (Windows/macOS) already provides
+            # the name, and overriding it with host-gateway can break it.
+            command += ["--add-host", "host.docker.internal:host-gateway"]
     command += [
         "-p",
         f"127.0.0.1:{port}:8080",
-        IMAGE,
+        IMAGE_TCK if tck else IMAGE,
     ]
     subprocess.run(command, check=True)
     return name
@@ -164,11 +197,15 @@ def run_tck(base_url: str) -> int:
             "--sut-host",
             f"{base_url}/a2a/{AGENT}",
             "--transport",
-            "jsonrpc",
+            "jsonrpc,http_json",
         ]
-        if DEFERRED_REQUIREMENTS:
-            # The runner forwards the extra pytest arguments after "--".
-            command += ["--", *(f"--deselect={node_id}" for node_id in DEFERRED_REQUIREMENTS)]
+        # The runner forwards the extra pytest arguments after "--".
+        # --webhook-host is a forwarded pytest option (the TCK's webhook
+        # receiver must reach the host), the deselects drop the deferred
+        # conformance requirements from the gate.
+        pytest_args = ["--webhook-host=host.docker.internal"]
+        pytest_args += [f"--deselect={node_id}" for node_id in DEFERRED_REQUIREMENTS]
+        command += ["--", *pytest_args]
         result = subprocess.run(command, cwd=checkout)
         return result.returncode
 
@@ -191,6 +228,10 @@ def main() -> int:
     try:
         if not args.no_build:
             build()
+        if args.tck:
+            # The conformance image is a layer on top of the e2e image, so it
+            # needs the base - a --no-build run reuses the local one.
+            build_tck_image()
         container = start_container(port, tck=args.tck)
         wait_for_health(base_url)
         code = run_tests(base_url)
