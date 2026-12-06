@@ -11,6 +11,7 @@ import pytest
 from fastapi import FastAPI, Request
 from fastapi.responses import Response
 
+from a2a_opencode.config import PushConfig
 from tests.conftest import make_sidecar, serve, wait_for
 from tests.mock_oc.app import Scenario, text_turn
 
@@ -102,7 +103,7 @@ async def test_push_is_off_by_default_and_an_ordinary_send_still_completes() -> 
 @pytest.mark.asyncio
 async def test_a_push_config_url_outside_the_allowlist_is_rejected() -> None:
     """With push on, the REST create-config route refuses a non-allowlisted url with an error."""
-    async with make_sidecar(_scenario(), push_enabled=True, push_allow_targets=["127.0.0.1"]) as sidecar:
+    async with make_sidecar(_scenario(), push=PushConfig(enabled=True, allow_targets=["127.0.0.1"])) as sidecar:
         card = await sidecar.client.get("/a2a/build/.well-known/agent-card.json")
         assert card.status_code == 200
         assert card.json()["capabilities"]["pushNotifications"] is True
@@ -123,7 +124,7 @@ async def test_a_push_config_url_outside_the_allowlist_is_rejected() -> None:
 @pytest.mark.asyncio
 async def test_an_inline_push_config_outside_the_allowlist_is_rejected() -> None:
     """With push on, the inline config of a message:send hits the same validator."""
-    async with make_sidecar(_scenario(), push_enabled=True, push_allow_targets=["127.0.0.1"]) as sidecar:
+    async with make_sidecar(_scenario(), push=PushConfig(enabled=True, allow_targets=["127.0.0.1"])) as sidecar:
         await sidecar.mock.wait_for_stream()
         response = await sidecar.rpc("SendMessage", _send_with_inline_push(_message("hi"), BAD_URL))
         body = response.json()
@@ -159,7 +160,7 @@ async def test_a_push_notification_is_delivered_to_the_webhook() -> None:
     """A send with an inline config POSTs the task events to the webhook with the token header."""
     captured: list[dict[str, Any]] = []
     async with serve(create_webhook_app(captured)) as webhook_url:
-        async with make_sidecar(_scenario(), push_enabled=True, push_allow_targets=["127.0.0.1"]) as sidecar:
+        async with make_sidecar(_scenario(), push=PushConfig(enabled=True, allow_targets=["127.0.0.1"])) as sidecar:
             await sidecar.mock.wait_for_stream()
             params = _send_with_inline_push(_message("hi"), f"{webhook_url}/webhook")
             task = _task_of(await sidecar.result("SendMessage", params))

@@ -37,6 +37,8 @@ compat:
 #   enabled: true
 #   max_bytes: 10485760
 #   dir: .a2a-files
+#   url: false
+#   allow_targets: [localhost]
 
 # The SQLite persistence of the task stores.
 # persistence:
@@ -48,3 +50,11 @@ compat:
 # push:
 #   enabled: true
 #   allow_targets: [localhost]
+
+# Optional AgentCard metadata (empty by default).
+# card:
+#   provider:
+#     organization: Acme
+#     url: https://acme.example
+#   documentation_url: https://acme.example/docs
+#   icon_url: https://acme.example/icon.png

@@ -9,7 +9,6 @@ import logging
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import Any
-from urllib.parse import urlparse
 
 import httpx
 from a2a.auth.user import User
@@ -25,7 +24,6 @@ from a2a.server.tasks import InMemoryTaskStore
 from a2a.server.tasks.base_push_notification_sender import BasePushNotificationSender
 from a2a.server.tasks.inmemory_push_notification_config_store import InMemoryPushNotificationConfigStore
 from a2a.types import AgentCard
-from a2a.utils.push_url_validator import validate_push_notification_url
 from fastapi import FastAPI
 from starlette.authentication import (
     AuthCredentials,
@@ -43,6 +41,7 @@ from .config import AppConfig
 from .executor import TERMINAL_STATES, OcAgentExecutor, sweep_orphaned_files
 from .oc.client import OcClient, OcError
 from .oc.eventbus import OcEventBus
+from .urls import make_push_url_validator
 
 logger = logging.getLogger(__name__)
 
@@ -53,35 +52,6 @@ AGENT_RPC_PREFIX = "/a2a"
 #: (the card changes rarely - the agent set is frozen at startup) and the
 #: ETag of the route makes a revalidation cheap.
 CARD_CACHE_CONTROL = "public, max-age=300"
-
-
-def make_push_url_validator(allow_targets: frozenset[str]) -> Callable[[str], Awaitable[bool]]:
-    """The push-URL policy of the sidecar: the allowlist first, then the SDK.
-
-    The allowlist holds exact, lowercased hostnames - no wildcards, ports or
-    paths. An allowlisted host is accepted without the DNS screening the SDK
-    does (a host like ``host.docker.internal`` resolves to a private address
-    the SDK would refuse). Every other URL is screened by the SDK validator.
-
-    The callable never raises: the request handler does not catch a raising
-    validator, so an error would become a 500 instead of a refused config.
-    """
-
-    async def validate(url: str) -> bool:
-        try:
-            parsed = urlparse(url)
-            _ = parsed.port  # ValueError on a malformed port
-            host = (parsed.hostname or "").lower()
-        except Exception:  # fail closed; never raise into _reject_unsafe_push_url
-            return False
-        if parsed.scheme in ("http", "https") and host in allow_targets:
-            return True
-        try:
-            return await validate_push_notification_url(url)
-        except Exception:  # a non-OSError (e.g. IDNA/UnicodeError) must not become a 500
-            return False
-
-    return validate
 
 
 class ApiKeyUser(User, BaseUser):

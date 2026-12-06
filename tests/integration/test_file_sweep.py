@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from a2a_opencode.config import FilesConfig, PersistenceConfig
 from tests.conftest import (
     Sidecar,
     build_sidecar,
@@ -41,7 +42,9 @@ async def test_the_sidecar_lifespan_sweeps_orphaned_directories(tmp_path: Path) 
     stray = files_dir / "stray.txt"
     stray.write_text("keep me", encoding="utf-8")
 
-    async with make_sidecar(Scenario(agents=AGENTS, default_agent="build"), files_enabled=True, files_dir=str(files_dir)):
+    async with make_sidecar(
+        Scenario(agents=AGENTS, default_agent="build"), files=FilesConfig(enabled=True, dir=str(files_dir))
+    ):
         for orphan in orphans:
             assert not orphan.exists()
         assert stray.exists()
@@ -101,14 +104,19 @@ async def test_a_restart_keeps_the_directories_of_recovered_tasks(tmp_path: Path
     db = tmp_path / "tasks.db"
     scenario = Scenario(agents=AGENTS, default_agent="build", turns=[hold_turn()])
     async with mock_oc(scenario) as mock:
-        cfg = make_config(mock.url, persistence_path=db, files_enabled=True, files_dir=str(files_dir), cwd=tmp_path)
+        cfg = make_config(
+            mock.url,
+            persistence=PersistenceConfig(path=str(db)),
+            files=FilesConfig(enabled=True, dir=str(files_dir)),
+            cwd=tmp_path,
+        )
         app1 = await build_sidecar(cfg)
         async with serving(app1, mock) as sidecar:
             await mock.wait_for_stream()
             message = {
                 "role": "ROLE_USER",
                 "messageId": "msg-client-sweep",
-                "parts": [{"text": "hold"}, _raw_part(b"bytes")],
+                "parts": [{"text": "hold"}, _raw_part(b"bytes", media_type="text/plain")],
             }
             task_id, reader = await _start_a_held_task(sidecar, message)
             task_dir = files_dir / hashlib.sha256(task_id.encode("utf-8")).hexdigest()[:16]

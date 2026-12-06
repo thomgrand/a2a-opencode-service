@@ -15,7 +15,7 @@ from fastapi import FastAPI
 
 import a2a_opencode.__main__ as entrypoint
 from a2a_opencode.__main__ import _agent_list, _check_version, _serve, server_config
-from a2a_opencode.config import load_config
+from a2a_opencode.config import CardConfig, FilesConfig, ProviderConfig, load_config
 from a2a_opencode.oc.client import OcClient
 from a2a_opencode.oc.eventbus import OcEventBus
 from tests.conftest import build_sidecar, make_config, make_sidecar, serve
@@ -193,13 +193,14 @@ async def test_the_model_routes_are_read_with_the_location(tmp_path: Path) -> No
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("agent", "models", "default_model", "expected_input"),
+    ("agent", "models", "default_model", "expected_input", "files_enabled"),
     [
         pytest.param(
             {**DEFAULT_AGENT, "model": {"id": "z-ai/glm-5.3-flash", "providerID": "openrouter"}},
             [{"id": "z-ai/glm-5.3-flash", "capabilities": {"input": ["text", "image"], "output": ["text"]}}],
             None,
             ["text/plain", "image/*"],
+            True,
             id="named-model",
         ),
         pytest.param(
@@ -207,6 +208,7 @@ async def test_the_model_routes_are_read_with_the_location(tmp_path: Path) -> No
             [],
             {"id": "m1", "capabilities": {"input": ["text"], "output": ["text"]}},
             ["text/plain"],
+            True,
             id="default-model",
         ),
         pytest.param(
@@ -214,7 +216,16 @@ async def test_the_model_routes_are_read_with_the_location(tmp_path: Path) -> No
             [{"id": "m1"}],
             None,
             ["text/plain"],
+            True,
             id="unknown-model",
+        ),
+        pytest.param(
+            DEFAULT_AGENT,
+            [],
+            {"id": "m1", "capabilities": {"input": ["text", "image"], "output": ["text"]}},
+            ["text/plain"],
+            False,
+            id="files-off",
         ),
     ],
 )
@@ -223,16 +234,42 @@ async def test_the_card_advertises_the_media_types_of_the_model(
     models: list[dict[str, Any]],
     default_model: dict[str, Any] | None,
     expected_input: list[str],
+    files_enabled: bool,
 ) -> None:
-    """The card modes come from the capabilities of the agent's model, and the card is cacheable."""
+    """The card modes come from the capabilities of the agent's model, gated by the file intake."""
     scenario = Scenario(agents=[agent], default_agent="build", models=models, default_model=default_model)
-    async with make_sidecar(scenario) as sidecar:
+    async with make_sidecar(scenario, files=FilesConfig(enabled=files_enabled)) as sidecar:
         response = await sidecar.client.get("/a2a/build/.well-known/agent-card.json")
         card = response.json()
         assert card["defaultInputModes"] == expected_input
         assert card["defaultOutputModes"] == ["text/plain"]
         # The card is a public document - the spec asks it to be cacheable.
         assert "max-age" in response.headers["cache-control"]
+
+
+@pytest.mark.asyncio
+async def test_the_card_renders_the_configured_metadata() -> None:
+    """The configured provider/documentationUrl/iconUrl render; a default sidecar omits them."""
+    scenario = Scenario(agents=[DEFAULT_AGENT], default_agent="build")
+    async with make_sidecar(
+        scenario,
+        card=CardConfig(
+            provider=ProviderConfig(organization="Acme", url="https://acme.example"),
+            documentation_url="https://docs.example",
+            icon_url="https://icon.example",
+        ),
+    ) as sidecar:
+        for path in ("/a2a/build/.well-known/agent-card.json", "/.well-known/agent-card.json"):
+            card = (await sidecar.client.get(path)).json()
+            assert card["provider"] == {"organization": "Acme", "url": "https://acme.example"}
+            assert card["documentationUrl"] == "https://docs.example"
+            assert card["iconUrl"] == "https://icon.example"
+
+    async with make_sidecar(scenario) as sidecar:
+        card = (await sidecar.client.get("/a2a/build/.well-known/agent-card.json")).json()
+        assert "provider" not in card
+        assert "documentationUrl" not in card
+        assert "iconUrl" not in card
 
 
 # -- the startup race ------------------------------------------------------

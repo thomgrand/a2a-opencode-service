@@ -5,6 +5,7 @@ OpenCode prompts and OpenCode events into A2A task updates.
 """
 
 import asyncio
+import fnmatch
 import hashlib
 import logging
 import secrets
@@ -14,6 +15,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
+from urllib.parse import urlparse
 
 from a2a.helpers.proto_helpers import new_data_part, new_text_part
 from a2a.server.agent_execution.agent_executor import AgentExecutor
@@ -44,6 +46,7 @@ from .oc.client import SESSION_TIME_UNIT_MS, OcClient, OcError
 from .oc.eventbus import OcEventBus
 from .persistence import Persistence, _StoreEventQueue
 from .registry import TERMINAL_STATES, TaskBinding, TaskRegistry, TaskStateValue
+from .urls import fetch_url_file, make_push_url_validator
 
 logger = logging.getLogger(__name__)
 
@@ -139,13 +142,31 @@ def _map_decision(value: Any) -> str | None:
     return _DECISION_VALUES.get(str(value).strip().lower())
 
 
+def check_media_types(message: Message, modes: tuple[str, ...]) -> None:
+    """Refuse a file part whose media type the card never advertised.
+
+    Only ``raw``/``url`` file parts are checked: a text or data part keeps
+    its pre-existing behavior, whatever ``mediaType`` it carries. A file
+    part without a media type is skipped here and refused by the intake.
+    The modes are wildcards (``image/*``), so the match is an fnmatch, not
+    an exact membership test.
+    """
+    declared = [m.split(";", 1)[0].strip().lower() for m in modes]
+    for part in message.parts:
+        if part.WhichOneof("content") not in ("raw", "url"):
+            continue
+        essence = (part.media_type or "").split(";", 1)[0].strip().lower()
+        if essence and not any(fnmatch.fnmatchcase(essence, m) for m in declared):
+            raise ContentTypeNotSupportedError(f"Media type {part.media_type!r} is not supported")
+
+
 def _parts_and_decision(
     message: Message,
 ) -> tuple[str, tuple[str, str | None] | None]:
     """Split a message into its text and its decision; reject other part types.
 
-    A raw part carries a file, not text: the file intake reads it from the
-    message parts itself.
+    A raw or url part carries a file, not text: the file intake reads it
+    from the message parts itself.
     """
     text_parts: list[str] = []
     decision: tuple[str, str | None] | None = None
@@ -154,7 +175,7 @@ def _parts_and_decision(
         if which == "text":
             text_parts.append(part.text)
             continue
-        if which == "raw":
+        if which in ("raw", "url"):
             continue
         if which == "data":
             data = MessageToDict(part.data)
@@ -324,6 +345,7 @@ class OcAgentExecutor(AgentExecutor):
         registry: TaskRegistry,
         cfg: Config,
         *,
+        input_modes: tuple[str, ...] = ("text/plain",),
         tck_sut: bool = False,
         tck_hold_seconds: float = 4.0,
         store: TaskStore | None = None,
@@ -334,6 +356,10 @@ class OcAgentExecutor(AgentExecutor):
         self.bus = bus
         self.registry = registry
         self.cfg = cfg
+        #: The truthful input modes the card advertises - the same list.
+        self._input_modes = input_modes
+        #: The outbound-URL policy of the ``url`` file parts.
+        self._url_validator = make_push_url_validator(frozenset(t.lower() for t in cfg.files.allow_targets))
         #: The durable task store - set only when persistence is on.
         self.store = store
         self._persistence = persistence
@@ -359,6 +385,7 @@ class OcAgentExecutor(AgentExecutor):
         message = context.message
         if message is None:
             raise ContentTypeNotSupportedError("message without content")
+        check_media_types(message, self._input_modes)
         task_id = str(context.task_id or "")
         context_id = str(context.context_id or "")
 
@@ -431,7 +458,7 @@ class OcAgentExecutor(AgentExecutor):
     ) -> None:
         """Publish a new task and send its first prompt."""
         message = context.message
-        files = self._persist_files(message, task_id)
+        files = await self._persist_files(message, task_id)
         status = TaskStatus(state=TaskState.TASK_STATE_SUBMITTED)
         status.timestamp.FromDatetime(datetime.now(timezone.utc))
         await updater.event_queue.enqueue_event(
@@ -507,7 +534,7 @@ class OcAgentExecutor(AgentExecutor):
 
     async def _continue_task(self, message: Message, updater: TaskUpdater, binding: TaskBinding) -> None:
         """Send another prompt to a known, non-terminal task."""
-        files = self._persist_files(message, binding.task_id)
+        files = await self._persist_files(message, binding.task_id)
         queue = self.bus.subscribe(binding.session_id)
         try:
             item = await self.oc.prompt(
@@ -537,27 +564,40 @@ class OcAgentExecutor(AgentExecutor):
         digest = hashlib.sha256(task_id.encode("utf-8")).hexdigest()[:16]
         return files_base_dir(self.cfg) / digest
 
-    def _persist_files(self, message: Message | None, task_id: str) -> list[dict[str, Any]]:
-        """Persist the raw parts of a message and describe them for OpenCode.
+    async def _persist_files(self, message: Message | None, task_id: str) -> list[dict[str, Any]]:
+        """Persist the file parts of a message and describe them for OpenCode.
 
-        The file name is random - only the label of the attachment carries the
-        name the client sent.
+        A ``raw`` part carries the bytes, a ``url`` part is fetched behind
+        the outbound policy and the size cap. The file name is random - only
+        the label of the attachment carries the name the client sent.
         """
         attachments: list[dict[str, Any]] = []
         for part in message.parts if message is not None else []:
-            if part.WhichOneof("content") != "raw":
+            which = part.WhichOneof("content")
+            if which not in ("raw", "url"):
                 continue
             if not self.cfg.files.enabled:
                 raise ContentTypeNotSupportedError("file parts are disabled")
             if not part.media_type:
-                raise ContentTypeNotSupportedError("a raw part needs a mediaType")
-            if len(part.raw) > self.cfg.files.max_bytes:
-                raise InvalidParamsError(f"the file exceeds {self.cfg.files.max_bytes} bytes")
+                raise ContentTypeNotSupportedError(f"a {which} part needs a mediaType")
+            if which == "raw":
+                data = part.raw
+                name = Path(part.filename).name or "attachment"
+                if len(data) > self.cfg.files.max_bytes:
+                    raise InvalidParamsError(f"the file exceeds {self.cfg.files.max_bytes} bytes")
+            else:
+                if not self.cfg.files.url:
+                    raise ContentTypeNotSupportedError("url file parts are disabled")
+                data = await fetch_url_file(
+                    part.url,
+                    allowed=self._url_validator,
+                    max_bytes=self.cfg.files.max_bytes,
+                )
+                name = Path(part.filename or urlparse(part.url).path).name or "attachment"
             directory = self._task_dir(task_id)
             directory.mkdir(parents=True, exist_ok=True)
             path = directory / secrets.token_hex(16)
-            path.write_bytes(part.raw)
-            name = Path(part.filename).name or "attachment"
+            path.write_bytes(data)
             attachments.append({"uri": path.as_uri(), "name": name})
         return attachments
 

@@ -18,7 +18,7 @@ from a2a.server.owner_resolver import resolve_user_scope
 from a2a.server.tasks import DatabaseTaskStore
 from a2a.types import AgentCard
 
-from .cards import FALLBACK_MODES, build_card, resolve_modes
+from .cards import FALLBACK_MODES, build_card, resolve_modes, truthful_input_modes
 from .config import AppConfig, agent_matches, load_config
 from .executor import OcAgentExecutor
 from .oc.client import OcClient, OcError
@@ -195,6 +195,7 @@ async def _prepare(
         # In the root layout the single agent is mounted at the root itself.
         agent_path = "" if cfg.root else f"/a2a/{agent_id}"
         input_modes, output_modes = modes.get(agent_id, (list(FALLBACK_MODES), list(FALLBACK_MODES)))
+        truthful = truthful_input_modes(input_modes, files_enabled=cfg.config.files.enabled)
         cards[agent_id] = build_card(
             agent,
             public_url=public_url,
@@ -203,8 +204,9 @@ async def _prepare(
             v03_compat=cfg.config.compat.v03,
             server_version=version,
             push_enabled=cfg.config.push.enabled,
-            input_modes=input_modes,
+            input_modes=truthful,
             output_modes=output_modes,
+            card_metadata=cfg.config.card,
         )
         # With persistence every agent shares the engine but keeps its own
         # store; the owner resolver prefixes the agent so a task of one agent
@@ -223,6 +225,7 @@ async def _prepare(
             bus,
             registry,
             cfg.config,
+            input_modes=tuple(truthful),
             store=store,
             persistence=cfg.persistence,
             tck_sut=cfg.tck_sut,

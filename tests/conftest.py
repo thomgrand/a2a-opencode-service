@@ -22,6 +22,7 @@ from a2a_opencode.__main__ import _prepare
 from a2a_opencode.config import (
     AgentsConfig,
     AppConfig,
+    CardConfig,
     CompatConfig,
     Config,
     FilesConfig,
@@ -192,18 +193,17 @@ def make_config(
     permissions_mode: Literal["passthrough", "deny"] = "passthrough",
     patterns: list[str] | None = None,
     cwd: Path | None = None,
-    files_enabled: bool = False,
-    files_dir: str = "",
-    files_max_bytes: int = 10485760,
+    files: FilesConfig | None = None,
+    persistence: PersistenceConfig | None = None,
+    push: PushConfig | None = None,
+    card: CardConfig | None = None,
     blocking_timeout_seconds: float = 600.0,
     tck_sut: bool = False,
     tck_hold_seconds: float = 4.0,
-    persistence_path: Path | None = None,
-    retention_seconds: int = 259200,
-    push_enabled: bool = False,
-    push_allow_targets: list[str] | None = None,
 ) -> AppConfig:
     """Build the app config of a test sidecar."""
+    files_config = files or FilesConfig()
+    persistence_config = persistence or PersistenceConfig()
     return AppConfig(
         config=Config(
             server=ServerConfig(
@@ -217,17 +217,19 @@ def make_config(
             permissions=PermissionsConfig(mode=permissions_mode),
             compat=CompatConfig(v03=True),
             oc=OcConfig(url=oc_url),
-            files=FilesConfig(enabled=files_enabled, dir=files_dir, max_bytes=files_max_bytes),
-            persistence=PersistenceConfig(
-                path=str(persistence_path) if persistence_path is not None else None,
-                retention_seconds=retention_seconds,
-            ),
-            push=PushConfig(enabled=push_enabled, allow_targets=push_allow_targets or []),
+            files=files_config,
+            persistence=persistence_config,
+            push=push or PushConfig(),
+            card=card or CardConfig(),
         ),
         secrets=Secrets(oc_password=SecretStr(password), api_keys=api_keys or []),
         root=root,
         # The same persistence ``load_config`` would build for the path.
-        persistence=build_persistence(str(persistence_path), retention_seconds) if persistence_path is not None else None,
+        persistence=(
+            build_persistence(persistence_config.path, persistence_config.retention_seconds)
+            if persistence_config.path is not None
+            else None
+        ),
         tck_sut=tck_sut,
         tck_hold_seconds=tck_hold_seconds,
     )
@@ -254,8 +256,7 @@ async def restart_sidecar(cfg: AppConfig, current_app: Any) -> Any:
     app gets a fresh config (and with it a fresh engine) for the same file.
     """
     assert cfg.persistence is not None, "a restart test needs a persistence_path"
-    persistence_path = cfg.config.persistence.path
-    assert persistence_path, "a restart test needs a persistence_path"
+    assert cfg.config.persistence.path, "a restart test needs a persistence_path"
     del current_app  # the shutdown of the served app is the caller's exit of serve()
     return await build_sidecar(
         make_config(
@@ -266,16 +267,13 @@ async def restart_sidecar(cfg: AppConfig, current_app: Any) -> Any:
             permissions_mode=cfg.config.permissions.mode,
             patterns=cfg.config.agents.patterns,
             cwd=Path(cfg.config.sessions.cwd),
-            files_enabled=cfg.config.files.enabled,
-            files_dir=cfg.config.files.dir,
-            files_max_bytes=cfg.config.files.max_bytes,
+            files=cfg.config.files,
+            card=cfg.config.card,
             blocking_timeout_seconds=cfg.config.server.blocking_timeout_seconds,
             tck_sut=cfg.tck_sut,
             tck_hold_seconds=cfg.tck_hold_seconds,
-            persistence_path=Path(persistence_path),
-            retention_seconds=cfg.config.persistence.retention_seconds,
-            push_enabled=cfg.config.push.enabled,
-            push_allow_targets=cfg.config.push.allow_targets,
+            persistence=cfg.config.persistence,
+            push=cfg.config.push,
         )
     )
 

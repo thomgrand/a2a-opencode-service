@@ -11,6 +11,7 @@ from a2a.types import (
     AgentCapabilities,
     AgentCard,
     AgentInterface,
+    AgentProvider,
     AgentSkill,
     HTTPAuthSecurityScheme,
     SecurityRequirement,
@@ -18,6 +19,7 @@ from a2a.types import (
     StringList,
 )
 
+from .config import CardConfig
 from .oc.client import OcClient, OcError
 
 logger = logging.getLogger(__name__)
@@ -60,6 +62,18 @@ def model_modes(model: dict[str, Any] | None) -> tuple[list[str], list[str]]:
     inputs = _capability_modes(capabilities.get("input"))
     outputs = _capability_modes(capabilities.get("output"))
     return inputs or list(FALLBACK_MODES), outputs or list(FALLBACK_MODES)
+
+
+def truthful_input_modes(model_modes: list[str], *, files_enabled: bool) -> list[str]:
+    """The input modes the card and the executor share.
+
+    File parts are the only capability-derived modes; with the intake off the
+    agent supports text alone. ``text/plain`` stays first so a client that
+    reads only the first mode still offers text.
+    """
+    if not files_enabled:
+        return list(FALLBACK_MODES)
+    return list(dict.fromkeys([FALLBACK_MODES[0], *model_modes]))
 
 
 async def resolve_modes(
@@ -110,6 +124,7 @@ def build_card(
     push_enabled: bool = False,
     input_modes: list[str] | None = None,
     output_modes: list[str] | None = None,
+    card_metadata: CardConfig | None = None,
 ) -> AgentCard:
     """Build the A2A agent card of one OpenCode agent.
 
@@ -129,6 +144,7 @@ def build_card(
     name = str(agent.get("name") or agent_id)
     description = str(agent.get("description") or name)
     mode = str(agent.get("mode") or "all")
+    metadata = card_metadata or CardConfig()
 
     interfaces = [
         AgentInterface(
@@ -174,7 +190,11 @@ def build_card(
             )
         ],
         supported_interfaces=interfaces,
+        documentation_url=metadata.documentation_url or None,
+        icon_url=metadata.icon_url or None,
     )
+    if metadata.provider.organization or metadata.provider.url:
+        card.provider.CopyFrom(AgentProvider(organization=metadata.provider.organization, url=metadata.provider.url))
     if auth_enabled:
         card.security_schemes["bearerAuth"].CopyFrom(
             SecurityScheme(http_auth_security_scheme=HTTPAuthSecurityScheme(scheme="bearer"))

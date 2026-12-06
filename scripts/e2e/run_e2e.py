@@ -57,19 +57,7 @@ TCK_REF = "main"
 # supports — they are NOT gate exceptions and never belong here.
 # The entries are exact pytest node ids, e.g.
 # "tests/compatibility/jsonrpc/test_error_codes.py::TestX::test_y"
-DEFERRED_REQUIREMENTS: list[str] = [
-    # TODO(#9): the sidecar does not enforce the media types the agent card
-    # declares - the card modes and the file intake can contradict each
-    # other, so the server accepts parts it never advertised.
-    "tests/compatibility/core_operations/test_requirements.py::test_must_requirement[CORE-SEND-003-jsonrpc]",
-    # TODO(#9): the sidecar does not enforce the media types the agent card
-    # declares - the card modes and the file intake can contradict each
-    # other, so the server accepts parts it never advertised.
-    "tests/compatibility/core_operations/test_requirements.py::test_must_requirement[CORE-SEND-003-http_json]",
-    # TODO(#9): the same media-type gap over the REST binding - the sidecar
-    # accepts a part whose media type the agent card does not advertise.
-    "tests/compatibility/http_json/test_http_status.py::TestHttpJsonStatusCodes::test_content_type_not_supported_returns_expected_error",
-]
+DEFERRED_REQUIREMENTS: list[str] = []
 
 #: The root of the repository (the docker build context).
 ROOT = Path(__file__).resolve().parents[2]

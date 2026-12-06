@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+from a2a_opencode.config import PersistenceConfig
 from tests.conftest import (
     _bearer,
     _message,
@@ -44,7 +45,7 @@ def _binding_count(db: Path, task_id: str) -> int:
 async def test_a_completed_task_survives_a_restart(tmp_path: Path) -> None:
     """A task read after the restart answers with its original result."""
     async with mock_oc(_scenario(turns=[text_turn("first answer")])) as mock:
-        cfg = make_config(mock.url, persistence_path=tmp_path / "tasks.db", cwd=tmp_path)
+        cfg = make_config(mock.url, persistence=PersistenceConfig(path=str(tmp_path / "tasks.db")), cwd=tmp_path)
         app1 = await build_sidecar(cfg)
         async with serving(app1, mock) as sidecar:
             await mock.wait_for_stream()
@@ -67,7 +68,7 @@ async def test_a_completed_task_survives_a_restart(tmp_path: Path) -> None:
 async def test_a_known_context_id_continues_the_same_session_after_a_restart(tmp_path: Path) -> None:
     """A send on a recovered context id reuses the pre-restart OC session."""
     async with mock_oc(_scenario(turns=[text_turn("one"), text_turn("two")])) as mock:
-        cfg = make_config(mock.url, persistence_path=tmp_path / "tasks.db", cwd=tmp_path)
+        cfg = make_config(mock.url, persistence=PersistenceConfig(path=str(tmp_path / "tasks.db")), cwd=tmp_path)
         app1 = await build_sidecar(cfg)
         async with serving(app1, mock) as sidecar:
             await mock.wait_for_stream()
@@ -91,7 +92,12 @@ async def test_a_known_context_id_continues_the_same_session_after_a_restart(tmp
 async def test_per_agent_and_per_key_isolation_survive_persistence(tmp_path: Path) -> None:
     """After a restart a task is still only readable by its own key and agent."""
     async with mock_oc(_scenario()) as mock:
-        cfg = make_config(mock.url, persistence_path=tmp_path / "tasks.db", cwd=tmp_path, api_keys=["key-a", "key-b"])
+        cfg = make_config(
+            mock.url,
+            persistence=PersistenceConfig(path=str(tmp_path / "tasks.db")),
+            cwd=tmp_path,
+            api_keys=["key-a", "key-b"],
+        )
         app1 = await build_sidecar(cfg)
         async with serving(app1, mock) as sidecar:
             await mock.wait_for_stream()
@@ -127,7 +133,7 @@ async def test_a_zero_retention_prunes_nothing(tmp_path: Path) -> None:
     """A retention of 0 seconds keeps every row, however old it is."""
     db = tmp_path / "tasks.db"
     async with mock_oc(_scenario()) as mock:
-        cfg = make_config(mock.url, persistence_path=db, retention_seconds=0, cwd=tmp_path)
+        cfg = make_config(mock.url, persistence=PersistenceConfig(path=str(db), retention_seconds=0), cwd=tmp_path)
         app1 = await build_sidecar(cfg)
         async with serving(app1, mock) as sidecar:
             await mock.wait_for_stream()
@@ -152,7 +158,7 @@ async def test_a_finite_retention_removes_terminal_rows_after_a_restart(tmp_path
     """A terminal row past the TTL is pruned at boot - task and binding."""
     db = tmp_path / "tasks.db"
     async with mock_oc(_scenario()) as mock:
-        cfg = make_config(mock.url, persistence_path=db, retention_seconds=60, cwd=tmp_path)
+        cfg = make_config(mock.url, persistence=PersistenceConfig(path=str(db), retention_seconds=60), cwd=tmp_path)
         app1 = await build_sidecar(cfg)
         async with serving(app1, mock) as sidecar:
             await mock.wait_for_stream()
@@ -177,7 +183,7 @@ async def test_a_non_terminal_binding_survives_the_retention(tmp_path: Path) -> 
     """A working binding past the TTL is neither pruned nor force-terminated."""
     db = tmp_path / "tasks.db"
     async with mock_oc(_scenario(turns=[hold_turn(), text_turn("late answer")])) as mock:
-        cfg = make_config(mock.url, persistence_path=db, retention_seconds=60, cwd=tmp_path)
+        cfg = make_config(mock.url, persistence=PersistenceConfig(path=str(db), retention_seconds=60), cwd=tmp_path)
         app1 = await build_sidecar(cfg)
         async with serving(app1, mock) as sidecar:
             await mock.wait_for_stream()

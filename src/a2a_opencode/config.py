@@ -81,7 +81,10 @@ class FilesConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    enabled: Annotated[bool, Field(description="Accept inline `raw` file parts.")] = False
+    enabled: Annotated[
+        bool,
+        Field(description="Master switch for file parts (`raw`, and `url` when `files.url` is also on); off by default."),
+    ] = False
     max_bytes: Annotated[int, Field(gt=0, description="The size cap of one file part (10 MiB).")] = 10485760
     dir: Annotated[
         str,
@@ -89,6 +92,16 @@ class FilesConfig(BaseModel):
             description="Where the uploaded files are persisted. A relative path is read below the directory the sidecar runs in; the default is `.a2a-files`."
         ),
     ] = ".a2a-files"
+    url: Annotated[
+        bool,
+        Field(description="Fetch and accept `url`-referenced file parts (needs `files.enabled`); off by default."),
+    ] = False
+    allow_targets: Annotated[
+        list[str],
+        Field(
+            description="Exact hostnames allowed without SSRF screening for `url` parts; bare hostnames, no scheme/port/path."
+        ),
+    ] = []
 
 
 class PersistenceConfig(BaseModel):
@@ -182,6 +195,25 @@ class PushConfig(BaseModel):
     ] = []
 
 
+class ProviderConfig(BaseModel):
+    """The optional ``provider`` of the A2A card."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    organization: Annotated[str, Field(description="Organization of `provider` on the A2A card.")] = ""
+    url: Annotated[str, Field(description="Homepage url of `provider` on the A2A card.")] = ""
+
+
+class CardConfig(BaseModel):
+    """The optional A2A agent-card metadata."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    provider: Annotated[ProviderConfig, Field(description="Optional `provider` of the A2A card.")] = ProviderConfig()
+    documentation_url: Annotated[str, Field(description="A2A card `documentationUrl`.")] = ""
+    icon_url: Annotated[str, Field(description="A2A card `iconUrl`.")] = ""
+
+
 class OcConfig(BaseModel):
     """The OpenCode upstream."""
 
@@ -210,6 +242,7 @@ class Config(BaseModel):
         PushConfig,
         Field(description="Outbound task push notifications (off by default)."),
     ] = PushConfig()
+    card: Annotated[CardConfig, Field(description="Optional A2A agent-card metadata.")] = CardConfig()
 
 
 class Secrets(BaseModel):

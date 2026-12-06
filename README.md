@@ -91,7 +91,7 @@ The yaml file (`-c/--config`) holds the non-secret settings, the environment hol
 - One OpenCode server per sidecar; no aggregation of several.
 - The `HTTP+JSON` REST binding is always served; gRPC is not offered. Push notifications are off by default (`push.enabled` gates them, `push.allow_targets` names the webhook hosts that skip the SSRF screening). When on, the delivery is best-effort - one POST per task event, no retry - and `tasks/get` stays authoritative. The push configs live in memory - a restart forgets them. No extended card, no JWS signing.
 - A blocking turn fails after `server.blocking_timeout_seconds` (10 minutes by default).
-- File parts are inline `raw` only and are off by default. A `url` part is refused. The uploaded files are removed when the turn ends - a restart sweeps whatever a crash left behind, except the directories of tasks recovered through `persistence.path`.
+- File parts are off by default (`files.enabled`). Inline `raw` parts are always part of the master switch; `url`-referenced parts are a separate opt-in (`files.url`, off by default) that the sidecar fetches itself behind the push SSRF guard (`files.allow_targets` names internal hosts) and caps with `files.max_bytes`. The uploaded and fetched files are removed when the turn ends - a restart sweeps whatever a crash left behind, except the directories of tasks recovered through `persistence.path`.
 
 ## Contributing
 

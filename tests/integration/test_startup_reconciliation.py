@@ -16,7 +16,7 @@ from typing import Any
 
 import pytest
 
-from a2a_opencode.config import AppConfig
+from a2a_opencode.config import AppConfig, PersistenceConfig
 from a2a_opencode.registry import TERMINAL_STATES
 from tests.conftest import (
     MockOc,
@@ -48,7 +48,7 @@ async def _torn_down_mid_turn(tmp_path: Path, scenario: Scenario) -> AsyncIterat
     session id - the turn is still open on the mock.
     """
     async with mock_oc(scenario) as mock:
-        cfg = make_config(mock.url, persistence_path=tmp_path / "tasks.db")
+        cfg = make_config(mock.url, persistence=PersistenceConfig(path=str(tmp_path / "tasks.db")))
         app1 = await build_sidecar(cfg)
         async with serving(app1, mock) as sidecar:
             await mock.wait_for_stream()
@@ -156,7 +156,7 @@ async def test_an_errored_assistant_message_is_a_failure_signal(tmp_path: Path) 
 async def test_a_pending_permission_survives_a_restart(tmp_path: Path) -> None:
     scenario = _scenario(turns=[permission_turn("Run ls?")])
     async with mock_oc(scenario) as mock:
-        cfg = make_config(mock.url, persistence_path=tmp_path / "tasks.db")
+        cfg = make_config(mock.url, persistence=PersistenceConfig(path=str(tmp_path / "tasks.db")))
         app1 = await build_sidecar(cfg)
         async with serving(app1, mock) as sidecar:
             await mock.wait_for_stream()

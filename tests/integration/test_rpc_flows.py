@@ -15,8 +15,11 @@ from urllib.parse import urlparse
 from urllib.request import url2pathname
 
 import pytest
+from fastapi import FastAPI
+from starlette.responses import Response
 
-from tests.conftest import Sidecar, make_sidecar, wait_for
+from a2a_opencode.config import FilesConfig
+from tests.conftest import Sidecar, make_sidecar, serve, wait_for
 from tests.mock_oc.app import Scenario, hold_turn, permission_turn, text_turn
 
 AGENTS = [
@@ -30,6 +33,9 @@ def _scenario(**kwargs) -> Scenario:
         "agents": AGENTS,
         "default_agent": "build",
         "turns": [text_turn()],
+        # An image-capable model: the file-intake tests send image/png parts
+        # and the media-type check must accept them.
+        "default_model": {"id": "m1", "capabilities": {"input": ["text", "image"], "output": ["text"]}},
     }
     defaults.update(kwargs)
     return Scenario(**defaults)
@@ -397,7 +403,7 @@ async def test_cancelling_a_task_removes_its_files(tmp_path: Path) -> None:
     """A cancelled turn leaves no file behind."""
     files_dir = tmp_path / "files"
     scenario = _scenario(turns=[hold_turn()])
-    async with make_sidecar(scenario, files_enabled=True, files_dir=str(files_dir)) as sidecar:
+    async with make_sidecar(scenario, files=FilesConfig(enabled=True, dir=str(files_dir))) as sidecar:
         await sidecar.mock.wait_for_stream()
         message = {
             "role": "ROLE_USER",
@@ -498,7 +504,7 @@ async def test_a_raw_part_is_persisted_and_relayed_to_opencode(tmp_path: Path) -
     """The bytes reach OpenCode through the ``files`` field of the prompt."""
     files_dir = tmp_path / "files"
     payload = b"\x89PNG\r\n\x1a\nfake-image-bytes"
-    async with make_sidecar(_scenario(), files_enabled=True, files_dir=str(files_dir)) as sidecar:
+    async with make_sidecar(_scenario(), files=FilesConfig(enabled=True, dir=str(files_dir))) as sidecar:
         await sidecar.mock.wait_for_stream()
         message = {
             "role": "ROLE_USER",
@@ -548,7 +554,13 @@ async def test_a_raw_part_is_persisted_and_relayed_to_opencode(tmp_path: Path) -
             id="no-media-type",
         ),
         pytest.param(_raw_part(b"far too many bytes"), True, 4, -32602, id="oversized"),
-        pytest.param(_raw_part(b"bytes"), False, 10485760, -32005, id="disabled"),
+        pytest.param(
+            _raw_part(b"bytes", media_type="text/plain"),
+            False,
+            10485760,
+            -32005,
+            id="disabled",
+        ),
     ],
 )
 async def test_a_file_part_is_refused(
@@ -562,9 +574,7 @@ async def test_a_file_part_is_refused(
     files_dir = tmp_path / "files"
     async with make_sidecar(
         _scenario(),
-        files_enabled=files_enabled,
-        files_dir=str(files_dir),
-        files_max_bytes=max_bytes,
+        files=FilesConfig(enabled=files_enabled, dir=str(files_dir), max_bytes=max_bytes),
     ) as sidecar:
         message = {
             "role": "ROLE_USER",
@@ -575,6 +585,99 @@ async def test_a_file_part_is_refused(
         body = response.json()
         assert body["error"]["code"] == expected_code, body
         assert not files_dir.exists()
+
+
+@pytest.mark.asyncio
+async def test_a_url_part_is_refused_even_with_advertised_media_type() -> None:
+    """The dedicated files.url flag is the gate, not the media-type check."""
+    async with make_sidecar(_scenario(), files=FilesConfig(enabled=True, url=False)) as sidecar:
+        message = {
+            "role": "ROLE_USER",
+            "messageId": "msg-client-url",
+            "parts": [
+                {"text": "look"},
+                {"url": "http://example.com/x.png", "mediaType": "image/png", "filename": "x.png"},
+            ],
+        }
+        response = await sidecar.rpc("SendMessage", {"message": message})
+        assert response.json()["error"]["code"] == -32005, response.json()
+        assert sidecar.mock.state.prompts == []
+
+
+@pytest.mark.asyncio
+async def test_a_url_part_round_trips_when_enabled(tmp_path: Path) -> None:
+    """The fetched bytes are persisted as a file:// attachment and cleaned up after the turn."""
+    files_dir = tmp_path / "files"
+    payload = b"\x89PNG\r\n\x1a\nfetched-image-bytes"
+    app = FastAPI()
+
+    @app.get("/x.png")
+    async def x() -> Response:
+        return Response(content=payload, media_type="image/png")
+
+    async with serve(app) as app_url:
+        async with make_sidecar(
+            _scenario(),
+            files=FilesConfig(
+                enabled=True,
+                url=True,
+                allow_targets=["127.0.0.1"],
+                dir=str(files_dir),
+            ),
+        ) as sidecar:
+            await sidecar.mock.wait_for_stream()
+            message = {
+                "role": "ROLE_USER",
+                "messageId": "msg-client-url",
+                "parts": [
+                    {"text": "what is this?"},
+                    {"url": f"{app_url}/x.png", "mediaType": "image/png", "filename": "fetched.png"},
+                ],
+            }
+            task = _task_of(await sidecar.result("SendMessage", {"message": message}))
+            assert task["status"]["state"] == "TASK_STATE_COMPLETED"
+
+            prompt = sidecar.mock.state.prompts[0]
+            assert len(prompt["files"]) == 1
+            attachment = prompt["files"][0]
+            assert attachment["uri"].startswith("file://")
+            assert attachment["name"] == "fetched.png"
+            assert prompt["file_contents"] == [payload]
+
+            # The files of a finished turn are gone.
+            digest = hashlib.sha256(task["id"].encode("utf-8")).hexdigest()[:16]
+            assert not (files_dir / digest).exists()
+
+
+@pytest.mark.asyncio
+async def test_a_url_part_is_refused_for_a_non_allowlisted_host() -> None:
+    """The SSRF screen refuses a screened host before any bytes are relayed."""
+    async with make_sidecar(_scenario(), files=FilesConfig(enabled=True, url=True)) as sidecar:
+        message = {
+            "role": "ROLE_USER",
+            "messageId": "msg-client-url",
+            "parts": [
+                {"text": "look"},
+                {"url": "http://127.0.0.1:9/x.png", "mediaType": "image/png", "filename": "x.png"},
+            ],
+        }
+        response = await sidecar.rpc("SendMessage", {"message": message})
+        assert response.json()["error"]["code"] == -32602, response.json()
+        assert sidecar.mock.state.prompts == []
+
+
+@pytest.mark.asyncio
+async def test_a_file_part_with_an_unadvertised_media_type_is_refused() -> None:
+    """The media-type check runs at the top of execute, before the file intake."""
+    async with make_sidecar(_scenario(), files=FilesConfig(enabled=True)) as sidecar:
+        message = {
+            "role": "ROLE_USER",
+            "messageId": "msg-client-media",
+            "parts": [{"text": "look"}, _raw_part(b"tck", media_type="application/x-unsupported-tck-type")],
+        }
+        response = await sidecar.rpc("SendMessage", {"message": message})
+        assert response.json()["error"]["code"] == -32005, response.json()
+        assert sidecar.mock.state.prompts == []
 
 
 # -- the turn timeout -----------------------------------------------------
