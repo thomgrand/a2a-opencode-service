@@ -1,6 +1,11 @@
 # The sidecar config of the demo image.
 #
 # The file parts are enabled here so the e2e suite can exercise them; the
-# library default is off.
+# library default is off. The demo opts into full disclosure and the client
+# permission journey - the library defaults are redacted + deny.
 files:
   enabled: true
+publish:
+  mode: full
+permissions:
+  mode: passthrough

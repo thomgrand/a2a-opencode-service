@@ -19,7 +19,7 @@ from fastapi import FastAPI
 from starlette.responses import Response
 
 from a2a_opencode.config import FilesConfig
-from tests.conftest import Sidecar, make_sidecar, serve, wait_for
+from tests.conftest import Sidecar, _answer_text, make_sidecar, serve, wait_for
 from tests.mock_oc.app import Scenario, hold_turn, permission_turn, text_turn
 
 AGENTS = [
@@ -138,7 +138,7 @@ async def test_the_readme_journey_index_card_and_send() -> None:
         assert "error" not in body, body
         task = _task_of(body["result"])
         assert task["status"]["state"] == "TASK_STATE_COMPLETED"
-        assert _status_text(task) == "Hello from OpenCode"
+        assert _answer_text(task) == "Hello from OpenCode"
 
 
 # -- discovery ------------------------------------------------------------
@@ -261,7 +261,7 @@ async def test_a_blocking_send_completes_and_reuses_the_session() -> None:
         await sidecar.mock.wait_for_stream()
         first = _task_of(await sidecar.result("SendMessage", {"message": _message("hi")}))
         assert first["status"]["state"] == "TASK_STATE_COMPLETED"
-        assert _status_text(first) == "Hello from OpenCode"
+        assert _answer_text(first) == "Hello from OpenCode"
         assert first["id"]
         assert first["contextId"]
 

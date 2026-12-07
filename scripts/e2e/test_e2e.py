@@ -66,9 +66,12 @@ async def _rpc(client: httpx.AsyncClient, method: str, params: dict[str, Any]) -
 
 
 def _reply_text(task: dict[str, Any]) -> str:
-    """The text of the agent message of a finished task."""
-    parts = (task["status"].get("message") or {}).get("parts") or []
-    return "\n".join(part.get("text", "") for part in parts)
+    """The text of the answer artifact of a finished task."""
+    artifacts = task.get("artifacts") or []
+    if not artifacts:
+        return ""
+    parts = artifacts[-1].get("parts") or []
+    return "\n".join(part.get("text", "") for part in parts if "text" in part)
 
 
 @pytest.fixture

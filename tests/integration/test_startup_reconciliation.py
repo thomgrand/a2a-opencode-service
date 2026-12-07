@@ -21,6 +21,7 @@ from a2a_opencode.registry import TERMINAL_STATES
 from tests.conftest import (
     MockOc,
     Sidecar,
+    _answer_text,
     _message,
     _scenario,
     _start_a_held_task,
@@ -91,7 +92,7 @@ async def test_a_turn_that_finished_during_the_outage_reads_completed_with_the_a
         async with _resumed(mock, cfg, app1) as (sidecar, _app):
             task = await sidecar.result("GetTask", {"id": task_id})
             assert task["status"]["state"] == "TASK_STATE_COMPLETED"
-            assert _status_text(task) == "the answer"
+            assert _answer_text(task) == "the answer"
 
 
 @pytest.mark.asyncio
@@ -136,7 +137,7 @@ async def test_an_errored_assistant_message_is_a_failure_signal(tmp_path: Path) 
             Step(
                 events=[
                     {"type": "session.text.ended", "data": {"text": "boom", "finish": "error"}},
-                    {"type": "session.idle", "data": {}},
+                    {"type": "session.execution.succeeded", "data": {}},
                 ]
             )
         ]
@@ -187,7 +188,7 @@ async def test_a_pending_permission_survives_a_restart(tmp_path: Path) -> None:
                 )
             )
             # The reply itself can end the turn: the resumed consumer has its
-            # queue in place before the reply, so the terminal session.idle
+            # queue in place before the reply, so the terminal execution event
             # cannot fall into a gap between the reply and the subscribe.
             await wait_for(lambda: bool(mock.state.permission_replies))
             await wait_for(lambda: mock.state.sessions[session_id]["time"].get("idle") is not None)
@@ -206,7 +207,7 @@ async def test_a_turn_still_running_at_boot_streams_into_the_store(tmp_path: Pat
             # The resumed sidecar is subscribed: the remaining events arrive live.
             await mock.prompt(session_id, "go")
             task = await _wait_for_task_state(sidecar, task_id, "TASK_STATE_COMPLETED")
-            assert _status_text(task) == "late answer"
+            assert _answer_text(task) == "late answer"
 
 
 @pytest.mark.asyncio

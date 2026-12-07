@@ -20,9 +20,17 @@ agents:
     # - "build"
     # - "review-*"
 
-# How tool permission requests are handled.
+# What a turn publishes on the status channel: opaque hides all progress,
+# redacted shows the phase and the tool name, full adds reasoning text and
+# tool input/output. The answer itself is always one artifact.
+publish:
+  mode: redacted
+  heartbeat_seconds: 20
+
+# How tool permission requests are handled. passthrough asks the client and
+# is only allowed with publish.mode full; deny rejects the request server-side.
 permissions:
-  mode: passthrough
+  mode: deny
 
 # Protocol compatibility switches.
 compat:

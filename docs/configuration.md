@@ -38,9 +38,32 @@ The OpenCode url and its password resolve as a pair: the url comes from `OC_URL`
 
 `OPENROUTER_API_KEY` is not read by the sidecar - it belongs to the OpenCode process.
 
+## Publish modes
+
+`publish.mode` decides how much of a turn reaches the client. The answer is not part of that choice: every mode delivers it as exactly one artifact, `artifactId = "<taskId>:answer"`, with `lastChunk` only on that chunk, added at `TASK_STATE_COMPLETED`. The `COMPLETED` status carries no message; a task that completed without assistant text is an empty answer (the artifact exists, its text is empty). Progress rides the status channel as `WORKING` messages, and that is what the mode filters:
+
+| What happens in the turn | `opaque` | `redacted` (default) | `full` |
+|---|---|---|---|
+| Earlier assistant text blocks (narration) | dropped | `WORKING` status with a text part | same as `redacted` |
+| Reasoning block | dropped | DataPart `{"type": "reasoning", "phase": "started"\|"ended"}` | adds `text` on `ended` |
+| Tool call | dropped | DataPart `{"type": "tool", "name": …, "phase": …}` | adds `input` on start, `output` on end |
+| Wire silence | state-only `WORKING` heartbeat | same | same |
+| Permission ask | answered `reject` server-side, never surfaced | same | `TASK_STATE_INPUT_REQUIRED` with the raw ask |
+| Failure | generic status text, details in the server log | same | raw OpenCode error text |
+
+Status messages land in `task.history` when the next status message replaces them; the heartbeat is state-only (no `message`) and never grows the history. `publish.heartbeat_seconds` sets how long the wire may stay silent before a heartbeat (20 seconds by default); `0` disables it.
+
+`redacted` is structured redaction, not content redaction: narration is real model output and may quote paths, commands or error text. A deployment that must not disclose model content uses `opaque`; deployments with different disclosure needs run separate sidecar instances, because the mode is global.
+
+The permission modes are paired with the publish mode: `permissions.mode: passthrough` asks the client and is only valid with `publish.mode: full`, because the raw ask cannot be surfaced in a mode that hides progress. `opaque` and `redacted` require `permissions.mode: deny` (the default).
+
+### Migrating from the status-text answer
+
+The answer used to be the text of the final status message, and streaming produced per-leg artifact fragments. It is now one artifact per task: read `task.artifacts[-1]` (id `<taskId>:answer`) instead of `task.status.message.parts`. A `COMPLETED` task has no status message; `FAILED` and `CANCELED` keep one, and `INPUT_REQUIRED` carries the permission ask. Clients that still read the status text see an empty reply until they switch.
+
 ## Permissions
 
 OpenCode asks for permission before sensitive tool calls. The sidecar turns that into the A2A hitl mechanism:
 
-- `permissions.mode: passthrough` (the default) moves the task to `TASK_STATE_INPUT_REQUIRED` and carries the question. The client resumes the task with a decision part (`allow-once`, `allow-always` or `reject`).
-- `permissions.mode: deny` answers `reject` itself and the turn ends in its own terminal state.
+- `permissions.mode: passthrough` moves the task to `TASK_STATE_INPUT_REQUIRED` and carries the question. The client resumes the task with a decision part (`allow-once`, `allow-always` or `reject`). It is only valid with `publish.mode: full`.
+- `permissions.mode: deny` (the default) answers `reject` itself and the turn ends in its own terminal state.

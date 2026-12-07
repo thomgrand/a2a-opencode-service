@@ -49,9 +49,11 @@ async def blocking_send(url: str, text: str, binding: str) -> None:
         async for response in client.send_message(_request(text), context=CALL_CONTEXT):
             task = response.task
             print(f"task {task.id}: {TaskState.Name(task.status.state)}")
-            for part in task.status.message.parts:
-                if part.HasField("text"):
-                    print(f"reply: {part.text}")
+            artifacts = list(task.artifacts)
+            if artifacts:
+                for part in artifacts[-1].parts:
+                    if part.HasField("text"):
+                        print(f"reply: {part.text}")
 
 
 async def streaming_send(url: str, text: str, binding: str) -> None:

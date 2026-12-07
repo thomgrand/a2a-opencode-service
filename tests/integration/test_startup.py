@@ -98,10 +98,10 @@ def test_the_version_gate_refuses_an_old_build_and_only_warns_above_the_baseline
         _check_version("not-a-version")
     assert excinfo.value.exit_code == 2
 
-    _check_version("2.4.2")
+    _check_version("2.4.5")
 
     with caplog.at_level(logging.WARNING):
-        _check_version("2.4.3")
+        _check_version("2.4.6")
     assert [record for record in caplog.records if record.levelno == logging.WARNING]
 
 

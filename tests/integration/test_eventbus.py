@@ -188,7 +188,7 @@ async def test_a_full_queue_drops_the_oldest_event_and_warns_once(caplog: pytest
             queue = bus.subscribe("session-1")
             with caplog.at_level(logging.WARNING):
                 for index in range(BACKLOG_WARN_LIMIT + 3):
-                    bus.publish_synthetic("session-1", {"type": "session.idle", "data": {"index": index}})
+                    bus.publish_synthetic("session-1", {"type": "session.execution.succeeded", "data": {"index": index}})
             warnings = [record for record in caplog.records if "backlog" in record.getMessage()]
             assert len(warnings) == 1
             # The queue is full - the oldest event went, the freshest stayed.

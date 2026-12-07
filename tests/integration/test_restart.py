@@ -17,11 +17,11 @@ import pytest
 
 from a2a_opencode.config import PersistenceConfig
 from tests.conftest import (
+    _answer_text,
     _bearer,
     _message,
     _scenario,
     _start_a_held_task,
-    _status_text,
     _task_of,
     _wait_for_task_state,
     build_sidecar,
@@ -61,7 +61,7 @@ async def test_a_completed_task_survives_a_restart(tmp_path: Path) -> None:
             recovered = await sidecar.result("GetTask", {"id": task_id})
             assert recovered["status"]["state"] == "TASK_STATE_COMPLETED"
             assert recovered["contextId"] == context_id
-            assert _status_text(recovered) == "first answer"
+            assert _answer_text(recovered) == "first answer"
 
 
 @pytest.mark.asyncio
@@ -213,5 +213,5 @@ async def test_a_non_terminal_binding_survives_the_retention(tmp_path: Path) -> 
             # consumer, so driving the turn to its end moves the task to terminal.
             await mock.prompt(session_id, "go")
             finished = await _wait_for_task_state(sidecar, task_id, "TASK_STATE_COMPLETED")
-            assert _status_text(finished) == "late answer"
+            assert _answer_text(finished) == "late answer"
             assert _binding_count(db, task_id) == 1

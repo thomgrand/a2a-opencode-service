@@ -9,6 +9,10 @@
 # outbound webhooks.
 files:
   enabled: true
+publish:
+  mode: full
+permissions:
+  mode: passthrough
 push:
   enabled: true
   allow_targets:

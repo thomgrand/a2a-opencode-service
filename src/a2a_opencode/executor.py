@@ -11,6 +11,7 @@ import logging
 import secrets
 import shutil
 import time
+from collections.abc import Callable
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
@@ -25,6 +26,7 @@ from a2a.server.tasks.task_manager import TaskManager
 from a2a.server.tasks.task_store import TaskStore
 from a2a.server.tasks.task_updater import TaskUpdater
 from a2a.types import (
+    Artifact,
     ContentTypeNotSupportedError,
     InvalidParamsError,
     Message,
@@ -41,7 +43,7 @@ from pydantic import BaseModel, ConfigDict
 if TYPE_CHECKING:
     from a2a.server.agent_execution.active_task_registry import ActiveTaskRegistry
 
-from .config import Config
+from .config import Config, PublishMode
 from .oc.client import SESSION_TIME_UNIT_MS, OcClient, OcError
 from .oc.eventbus import OcEventBus
 from .persistence import Persistence, _StoreEventQueue
@@ -100,24 +102,29 @@ class Update(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     op: str
-    artifact_kind: str = ""
     text: str = ""
     state: TaskStateValue | None = None
+    #: A complete, mode-filtered DataPart - never the raw OpenCode payload.
     data: dict[str, Any] | None = None
     request_id: str = ""
 
 
 OP_ACTIVATE = "activate"
-OP_START_WORK = "start_work"
-OP_ARTIFACT_DELTA = "artifact_delta"
-OP_ARTIFACT_FINAL = "artifact_final"
-OP_STATUS_WORKING = "status_working"
+OP_ANSWER = "answer"
+OP_NARRATION = "narration"
+OP_STATUS = "status"
 OP_TERMINAL = "terminal"
 OP_PERMISSION_ASKED = "permission_asked"
 
+#: The updates that put something on the wire - they reset the heartbeat.
+_EMITTING_OPS = frozenset({OP_ACTIVATE, OP_NARRATION, OP_STATUS, OP_TERMINAL, OP_PERMISSION_ASKED})
+
+#: The key of the answer buffer. One turn has one answer: its last finished
+#: assistant text block.
+ANSWER_KEY = "answer"
+
 #: Events that belong to whichever task currently owns the session.
 SESSION_SCOPED = {
-    "session.idle",
     "session.status",
     "session.execution.started",
     "session.execution.succeeded",
@@ -129,12 +136,18 @@ SESSION_SCOPED = {
     "session.reasoning.started",
     "session.reasoning.delta",
     "session.reasoning.ended",
+    "session.tool.input.started",
     "session.tool.called",
     "session.tool.progress",
     "session.tool.success",
     "session.tool.failed",
     "permission.asked",
 }
+
+
+def _answer_artifact_id(task_id: str) -> str:
+    """The stable id of the one answer artifact of a task."""
+    return f"{task_id}:answer"
 
 
 def _map_decision(value: Any) -> str | None:
@@ -249,8 +262,18 @@ def _final_text(accumulated: dict[str, str]) -> str:
     return next(reversed(accumulated.values()))
 
 
-def oc_event_to_update(event: dict[str, Any], binding: TaskBinding, accumulated: dict[str, str]) -> list[Update]:
-    """Map one OpenCode event to the task updates it implies."""
+def oc_event_to_update(
+    event: dict[str, Any],
+    binding: TaskBinding,
+    accumulated: dict[str, str],
+    tool_names: dict[str, str],
+    mode: PublishMode,
+) -> list[Update]:
+    """Map one OpenCode event to the task updates it implies.
+
+    The progress DataParts are already filtered for ``mode``: the executor
+    never decides disclosure again.
+    """
     event_type = str(event.get("type", ""))
     data = event.get("data") or {}
 
@@ -258,42 +281,47 @@ def oc_event_to_update(event: dict[str, Any], binding: TaskBinding, accumulated:
         if data.get("inboxID") != binding.inbox_id:
             return []
         return [Update(op=OP_ACTIVATE)]
-    if event_type == "session.text.delta":
-        return [
-            Update(
-                op=OP_ARTIFACT_DELTA,
-                artifact_kind="text",
-                text=str(data.get("delta", "")),
-            )
-        ]
     if event_type == "session.text.ended":
-        return [
-            Update(
-                op=OP_ARTIFACT_FINAL,
-                artifact_kind="text",
-                text=str(data.get("text", "")),
-            )
-        ]
-    if event_type == "session.reasoning.delta":
-        return [
-            Update(
-                op=OP_ARTIFACT_DELTA,
-                artifact_kind="reasoning",
-                text=str(data.get("delta", "")),
-            )
-        ]
-    if event_type == "session.reasoning.ended":
-        return [
-            Update(
-                op=OP_ARTIFACT_FINAL,
-                artifact_kind="reasoning",
-                text=str(data.get("text", "")),
-            )
-        ]
-    if event_type.startswith("session.tool."):
-        payload = {key: value for key, value in data.items() if key not in ("sessionID", "assistantMessageID")}
-        return [Update(op=OP_STATUS_WORKING, data=payload)]
-    if event_type in ("session.idle", "session.execution.succeeded"):
+        # The last finished block is the answer; every earlier one is
+        # narration, flushed when the next block ends.
+        previous = _final_text(accumulated)
+        narration = [Update(op=OP_NARRATION, text=previous)] if mode != "opaque" and previous else []
+        return narration + [Update(op=OP_ANSWER, text=str(data.get("text", "")))]
+    if event_type in ("session.reasoning.started", "session.reasoning.ended"):
+        if mode == "opaque":
+            return []
+        phase = "started" if event_type.endswith(".started") else "ended"
+        part: dict[str, Any] = {"type": "reasoning", "phase": phase}
+        if phase == "ended" and mode == "full":
+            part["text"] = str(data.get("text", ""))
+        return [Update(op=OP_STATUS, data=part)]
+    if event_type == "session.tool.input.started":
+        # The only event that carries the tool name - correlate it by call id.
+        tool_names[str(data.get("id", ""))] = str(data.get("name", ""))
+        return []
+    if event_type == "session.tool.called":
+        if mode == "opaque":
+            return []
+        part = {
+            "type": "tool",
+            "name": tool_names.get(str(data.get("id", "")), ""),
+            "phase": "started",
+        }
+        if mode == "full":
+            part["input"] = data.get("input", {})
+        return [Update(op=OP_STATUS, data=part)]
+    if event_type in ("session.tool.success", "session.tool.failed"):
+        if mode == "opaque":
+            return []
+        part = {
+            "type": "tool",
+            "name": tool_names.get(str(data.get("id", "")), ""),
+            "phase": "ended",
+        }
+        if mode == "full":
+            part["output"] = data.get("content") or data.get("error") or {}
+        return [Update(op=OP_STATUS, data=part)]
+    if event_type == "session.execution.succeeded":
         return [
             Update(
                 op=OP_TERMINAL,
@@ -350,12 +378,15 @@ class OcAgentExecutor(AgentExecutor):
         tck_hold_seconds: float = 4.0,
         store: TaskStore | None = None,
         persistence: Persistence | None = None,
+        heartbeat_clock: Callable[[], float] | None = None,
     ) -> None:
         self.agent_id = agent_id
         self.oc = oc
         self.bus = bus
         self.registry = registry
         self.cfg = cfg
+        #: The monotonic clock of the heartbeat - injectable for tests.
+        self._clock = heartbeat_clock or time.monotonic
         #: The truthful input modes the card advertises - the same list.
         self._input_modes = input_modes
         #: The outbound-URL policy of the ``url`` file parts.
@@ -667,11 +698,39 @@ class OcAgentExecutor(AgentExecutor):
         Returns True when the turn reached a terminal update and False when
         the queue closed under it - the ``None`` sentinel means the event
         stream is gone.
+
+        While the task is WORKING, wire silence longer than
+        ``publish.heartbeat_seconds`` emits a state-only WORKING status, so a
+        client sees liveness without the status growing ``task.history``.
         """
         accumulated: dict[str, str] = {}
-        created: set[str] = set()
+        tool_names: dict[str, str] = {}
+        heartbeat = self.cfg.publish.heartbeat_seconds
+        last_output = self._clock()
         while True:
-            event = await queue.get()
+            timed_out = False
+            event: Any = None
+            if heartbeat == 0:
+                event = await queue.get()
+            else:
+                timeout = max(0.0, heartbeat - (self._clock() - last_output))
+                if timeout > 0:
+                    try:
+                        event = await asyncio.wait_for(queue.get(), timeout=timeout)
+                    except TimeoutError:
+                        timed_out = True
+                else:
+                    # A jumped clock must not swallow a queued event: take it
+                    # without waiting, and only a real silence is a heartbeat.
+                    try:
+                        event = queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        timed_out = True
+            if timed_out:
+                if binding.state == TaskState.TASK_STATE_WORKING:
+                    await updater.start_work(message=None)
+                last_output = self._clock()
+                continue
             if event is None:
                 return False
             event_type = str(event.get("type", ""))
@@ -679,10 +738,13 @@ class OcAgentExecutor(AgentExecutor):
             target = self._resolve_target(event_type, data, binding.session_id)
             if target is None or target.task_id != binding.task_id:
                 continue
-            for update in oc_event_to_update(event, binding, accumulated):
-                finished = await self._apply(update, binding, updater, accumulated, created, data)
-                if finished:
+            applied: list[Update] = []
+            for update in oc_event_to_update(event, binding, accumulated, tool_names, self.cfg.publish.mode):
+                applied.append(update)
+                if await self._apply(update, binding, updater, accumulated):
                     return True
+            if any(update.op in _EMITTING_OPS for update in applied):
+                last_output = self._clock()
 
     async def _apply(
         self,
@@ -690,8 +752,6 @@ class OcAgentExecutor(AgentExecutor):
         binding: TaskBinding,
         updater: TaskUpdater,
         accumulated: dict[str, str],
-        created: set[str],
-        data: dict[str, Any],
     ) -> bool:
         """Apply one update; returns True when the turn is over."""
         task_id = binding.task_id
@@ -703,41 +763,44 @@ class OcAgentExecutor(AgentExecutor):
                 await updater.start_work()
             return False
 
-        if update.op == OP_ARTIFACT_DELTA or update.op == OP_ARTIFACT_FINAL:
-            artifact_id = f"{data.get('assistantMessageID', '')}:{update.artifact_kind}"
-            if update.op == OP_ARTIFACT_FINAL:
-                accumulated[str(data.get("assistantMessageID", ""))] = update.text
-                await updater.add_artifact(
-                    parts=[new_text_part(update.text)],
-                    artifact_id=artifact_id,
-                    append=False,
-                    last_chunk=True,
-                )
-            else:
-                # The A2A spec only allows appending to an artifact that was
-                # already sent, so the first chunk creates it.
-                await updater.add_artifact(
-                    parts=[new_text_part(update.text)],
-                    artifact_id=artifact_id,
-                    append=artifact_id in created,
-                )
-                created.add(artifact_id)
+        if update.op == OP_ANSWER:
+            accumulated[ANSWER_KEY] = update.text
             return False
 
-        if update.op == OP_STATUS_WORKING:
+        if update.op == OP_NARRATION:
+            message = updater.new_agent_message(parts=[new_text_part(update.text)])
+            await updater.start_work(message)
+            return False
+
+        if update.op == OP_STATUS:
             message = updater.new_agent_message(parts=[new_data_part(update.data or {})])
             await updater.start_work(message)
             return False
 
         if update.op == OP_TERMINAL:
             state = update.state or TaskState.TASK_STATE_COMPLETED
-            message = updater.new_agent_message(parts=[new_text_part(update.text)])
             if state == TaskState.TASK_STATE_COMPLETED:
-                await updater.complete(message)
-            elif state == TaskState.TASK_STATE_FAILED:
-                await updater.failed(message)
+                # The one deliverable of the task, whole at completion in
+                # every mode. A stable id with append=False is latest-wins on
+                # a continued task.
+                await updater.add_artifact(
+                    parts=[new_text_part(update.text)],
+                    artifact_id=_answer_artifact_id(task_id),
+                    append=False,
+                    last_chunk=True,
+                )
+                await updater.complete(message=None)
             else:
-                await updater.cancel(message)
+                if self.cfg.publish.mode == "full":
+                    text = update.text
+                else:
+                    logger.warning("turn %s failed: %s", task_id, update.text)
+                    text = "the turn failed" if state == TaskState.TASK_STATE_FAILED else "the turn was interrupted"
+                message = updater.new_agent_message(parts=[new_text_part(text)])
+                if state == TaskState.TASK_STATE_FAILED:
+                    await updater.failed(message)
+                else:
+                    await updater.cancel(message)
             await self.registry.set_state(task_id, state)
             self.registry.clear_active(task_id)
             await self._prune()
@@ -763,13 +826,13 @@ class OcAgentExecutor(AgentExecutor):
             if binding.state in TERMINAL_STATES:
                 continue
             try:
-                await self._reconcile_idle(binding)
+                await self._reconcile_terminal(binding)
                 await self._reconcile_permission(binding)
             except OcError as exc:
                 logger.warning("Reconcile failed for task %s: %s", binding.task_id, exc)
 
-    async def _reconcile_idle(self, binding: TaskBinding) -> None:
-        """Synthesize a missing session.idle."""
+    async def _reconcile_terminal(self, binding: TaskBinding) -> None:
+        """Synthesize a missing execution terminal."""
         if binding.delivered_at is None:
             return
         session = await self.oc.session_get(binding.session_id)
@@ -780,7 +843,7 @@ class OcAgentExecutor(AgentExecutor):
             return
         self.bus.publish_synthetic(
             binding.session_id,
-            {"type": "session.idle", "data": {"sessionID": binding.session_id}},
+            {"type": "session.execution.succeeded", "data": {"sessionID": binding.session_id}},
         )
 
     async def _reconcile_permission(self, binding: TaskBinding) -> None:
@@ -862,15 +925,30 @@ class OcAgentExecutor(AgentExecutor):
             await self.registry.set_state(binding.task_id, state)
             return
         task.status.state = state
-        task.status.message.CopyFrom(
-            Message(
-                role=Role.ROLE_AGENT,
-                task_id=binding.task_id,
-                context_id=binding.context_id,
-                message_id=f"recovered-{binding.task_id}",
-                parts=[new_text_part(text)],
+        if state == TaskState.TASK_STATE_COMPLETED:
+            # The answer is the one artifact - never status text.
+            task.status.ClearField("message")
+            answer_id = _answer_artifact_id(binding.task_id)
+            for index in range(len(task.artifacts) - 1, -1, -1):
+                if task.artifacts[index].artifact_id == answer_id:
+                    del task.artifacts[index]
+            task.artifacts.append(Artifact(artifact_id=answer_id, parts=[new_text_part(text)]))
+        else:
+            if state == TaskState.TASK_STATE_FAILED:
+                logger.warning("task %s failed during the outage: %s", binding.task_id, text)
+                generic = "the turn failed"
+            else:
+                logger.warning("task %s was interrupted during the outage: %s", binding.task_id, text)
+                generic = "the turn was interrupted"
+            task.status.message.CopyFrom(
+                Message(
+                    role=Role.ROLE_AGENT,
+                    task_id=binding.task_id,
+                    context_id=binding.context_id,
+                    message_id=f"recovered-{binding.task_id}",
+                    parts=[new_text_part(generic)],
+                )
             )
-        )
         task.status.timestamp.FromDatetime(datetime.now(timezone.utc))
         await self.store.save(task, ctx)
         await self.registry.set_state(binding.task_id, state)

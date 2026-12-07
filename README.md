@@ -7,7 +7,7 @@ An [A2A](https://a2a-protocol.org) sidecar for [OpenCode V2](https://opencode.ai
 
 ## Requirements
 
-- A running OpenCode V2 API server, 2.3.0 or newer. An older one is refused, a newer one than the baseline (2.4.2) only warns - CI proves the fit against the latest stable OpenCode.
+- A running OpenCode V2 API server, 2.3.0 or newer. An older one is refused, a newer one than the baseline (2.4.5) only warns - CI proves the fit against the latest stable OpenCode.
 - Python 3.15 or newer.
 
 ## Quickstart
@@ -80,13 +80,14 @@ The sidecar is an isolation boundary by construction: no OpenCode route is proxi
 
 The yaml file (`-c/--config`) holds the non-secret settings, the environment holds the secrets. [config.example.yaml](config.example.yaml) carries every key - the active block is the default config, the commented keys show an example value.
 
-- [Configuration](docs/configuration.md) - the config file, the environment variables, the permission modes.
+- [Configuration](docs/configuration.md) - the config file, the environment variables, the publish and permission modes.
 - [TLS](docs/tls.md) - the HTTPS listener, a self-signed certificate and a proxy for a real one.
 - [Reference](docs/reference.md) - the flags and the routes.
 
 ## Known limitations
 
 - Tasks and their session mapping live in memory by default; `persistence.path` moves them into one SQLite file that survives a restart - a turn that finished during the outage is recovered with its final answer, a pending permission is restored, and a turn still running streams to completion. The incremental events of the outage are gone for good, and `tasks/resubscribe` after a restart yields the stored snapshot and then only future in-memory events.
+- The final answer is one artifact (id `<taskId>:answer`); a `COMPLETED` task has no status message. Progress disclosure is set by `publish.mode` (`opaque`, `redacted` or `full`) and is global to the sidecar; `redacted` hides structure, not narration content. See [configuration](docs/configuration.md).
 - The published agent set is frozen at startup - `agent.updated` and `config.updated` are subscribed but dropped, a restart picks up the changes.
 - One OpenCode server per sidecar; no aggregation of several.
 - The `HTTP+JSON` REST binding is always served; gRPC is not offered. Push notifications are off by default (`push.enabled` gates them, `push.allow_targets` names the webhook hosts that skip the SSRF screening). When on, the delivery is best-effort - one POST per task event, no retry - and `tasks/get` stays authoritative. The push configs live in memory - a restart forgets them. No extended card, no JWS signing.

@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 
-from tests.conftest import Sidecar, make_sidecar, wait_for
+from tests.conftest import Sidecar, _answer_text, make_sidecar, wait_for
 from tests.mock_oc.app import Scenario, text_turn
 
 AGENTS = [{"id": "build", "name": "Build", "mode": "all"}]
@@ -212,6 +212,5 @@ async def test_the_scripted_scenarios_are_off_by_default() -> None:
         )
         task = _task_of(result)
         assert task["status"]["state"] == "TASK_STATE_COMPLETED"
-        parts = task["status"]["message"]["parts"]
-        assert parts[0]["text"] == "Hello from OpenCode"
+        assert _answer_text(task) == "Hello from OpenCode"
         assert len(sidecar.mock.state.prompts) == 1

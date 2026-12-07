@@ -9,6 +9,7 @@ import logging
 import re
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -34,7 +35,7 @@ MIN_OC_VERSION = (2, 3, 0)
 #: The newest OpenCode this build vouches for - the maintainer-owned
 #: compatibility baseline. The CI-only ``LAST_TESTED_OC_VERSION`` marker is a
 #: separate dedup flag and never decides what this sidecar accepts.
-SUPPORTED_OC_VERSION = (2, 4, 2)
+SUPPORTED_OC_VERSION = (2, 4, 5)
 
 #: The version string of an OpenCode build, e.g. ``2.3.0`` or ``2.3.0-beta``.
 VERSION_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)")
@@ -161,6 +162,7 @@ async def _prepare(
     *,
     agent_settle: float = 1.0,
     agent_timeout: float = 30.0,
+    heartbeat_clock: Callable[[], float] | None = None,
 ) -> tuple[dict[str, AgentCard], dict[str, OcAgentExecutor], OcEventBus, OcClient, AgentCard | None]:
     """Probe OpenCode, publish the agents and wire the components."""
     oc = OcClient(cfg.config.oc.url or "", cfg.secrets.oc_password.get_secret_value())
@@ -230,6 +232,7 @@ async def _prepare(
             persistence=cfg.persistence,
             tck_sut=cfg.tck_sut,
             tck_hold_seconds=cfg.tck_hold_seconds,
+            heartbeat_clock=heartbeat_clock,
         )
         bus.register_reconciler(executors[agent_id].reconcile)
 

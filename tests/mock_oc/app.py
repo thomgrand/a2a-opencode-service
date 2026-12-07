@@ -127,7 +127,7 @@ def text_turn(text: str = "Hello from OpenCode", *, assistant_message_id: str = 
                             "text": text,
                         },
                     },
-                    {"type": "session.idle", "data": {}},
+                    {"type": "session.execution.succeeded", "data": {}},
                 ]
             )
         ]
@@ -144,7 +144,7 @@ def permission_turn(
     after: dict[str, Any] = (
         {"type": "session.execution.failed", "data": {"error": {"message": "tool denied"}}}
         if fail_after
-        else {"type": "session.idle", "data": {}}
+        else {"type": "session.execution.succeeded", "data": {}}
     )
     return Turn(
         steps=[
@@ -170,6 +170,94 @@ def permission_turn(
 def hold_turn() -> Turn:
     """A turn that never reaches a terminal event."""
     return Turn(steps=[Step(events=[])])
+
+
+def multi_leg_turn(
+    answer: str = "the final answer",
+    *,
+    narration: str = "I will check the file.",
+    reasoning: str = "the user wants a file check",
+    tool_name: str = "read",
+    tool_input: dict[str, Any] | None = None,
+    tool_output: list[dict[str, Any]] | None = None,
+) -> Turn:
+    """A turn with narration, a reasoning block, a tool call and a final answer."""
+    call_id = "call_1"
+    input_value = tool_input if tool_input is not None else {"path": "README.md"}
+    output_value = tool_output if tool_output is not None else [{"type": "text", "text": "file contents"}]
+    return Turn(
+        steps=[
+            Step(
+                events=[
+                    {
+                        "type": "session.text.started",
+                        "data": {"assistantMessageID": "am_1", "ordinal": 0},
+                    },
+                    {
+                        "type": "session.text.delta",
+                        "data": {"assistantMessageID": "am_1", "ordinal": 0, "delta": narration},
+                    },
+                    {
+                        "type": "session.text.ended",
+                        "data": {"assistantMessageID": "am_1", "ordinal": 0, "text": narration},
+                    },
+                    {
+                        "type": "session.reasoning.started",
+                        "data": {"assistantMessageID": "am_2", "ordinal": 0},
+                    },
+                    {
+                        "type": "session.reasoning.delta",
+                        "data": {"assistantMessageID": "am_2", "ordinal": 0, "delta": reasoning},
+                    },
+                    {
+                        "type": "session.reasoning.ended",
+                        "data": {"assistantMessageID": "am_2", "ordinal": 0, "text": reasoning},
+                    },
+                    {
+                        "type": "session.tool.input.started",
+                        "data": {"assistantMessageID": "am_2", "ordinal": 0, "id": call_id, "name": tool_name},
+                    },
+                    {
+                        "type": "session.tool.called",
+                        "data": {
+                            "assistantMessageID": "am_2",
+                            "ordinal": 0,
+                            "id": call_id,
+                            "input": input_value,
+                            "executed": True,
+                        },
+                    },
+                    {
+                        "type": "session.tool.progress",
+                        "data": {"assistantMessageID": "am_2", "ordinal": 0, "id": call_id, "metadata": {}},
+                    },
+                    {
+                        "type": "session.tool.success",
+                        "data": {
+                            "assistantMessageID": "am_2",
+                            "ordinal": 0,
+                            "id": call_id,
+                            "content": output_value,
+                            "executed": True,
+                        },
+                    },
+                    {
+                        "type": "session.text.started",
+                        "data": {"assistantMessageID": "am_3", "ordinal": 1},
+                    },
+                    {
+                        "type": "session.text.delta",
+                        "data": {"assistantMessageID": "am_3", "ordinal": 1, "delta": answer},
+                    },
+                    {
+                        "type": "session.text.ended",
+                        "data": {"assistantMessageID": "am_3", "ordinal": 1, "text": answer},
+                    },
+                    {"type": "session.execution.succeeded", "data": {}},
+                ]
+            )
+        ]
+    )
 
 
 class MockOcState:
@@ -580,7 +668,11 @@ async def _replay(state: MockOcState, turn: Turn, session_id: str, inbox_id: str
                 if data.get("error") is not None:
                     item["error"] = data["error"]
                 state.messages.setdefault(session_id, []).append(item)
-            elif envelope["type"] == "session.idle":
+            elif envelope["type"] in (
+                "session.execution.succeeded",
+                "session.execution.failed",
+                "session.execution.interrupted",
+            ):
                 if state.scenario.idle_message:
                     state.messages.setdefault(session_id, []).append(
                         {

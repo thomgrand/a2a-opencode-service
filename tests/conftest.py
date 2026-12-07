@@ -9,7 +9,7 @@ import base64
 import contextlib
 import inspect
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -29,6 +29,8 @@ from a2a_opencode.config import (
     OcConfig,
     PermissionsConfig,
     PersistenceConfig,
+    PublishConfig,
+    PublishMode,
     PushConfig,
     Secrets,
     ServerConfig,
@@ -167,6 +169,7 @@ async def make_sidecar(
     *,
     empty_agent_calls: int = 0,
     agents_after_calls: list[dict[str, Any]] | None = None,
+    heartbeat_clock: Callable[[], float] | None = None,
     **cfg_kwargs: Any,
 ) -> AsyncIterator[Sidecar]:
     """Start a mock OpenCode server and a sidecar in front of it."""
@@ -178,7 +181,7 @@ async def make_sidecar(
         async with httpx.AsyncClient(base_url=mock_url, timeout=10) as mock_client:
             mock = MockOc(url=mock_url, state=app.state.oc, client=mock_client)
             cfg = make_config(mock_url, **cfg_kwargs)
-            sidecar_app = await build_sidecar(cfg)
+            sidecar_app = await build_sidecar(cfg, heartbeat_clock=heartbeat_clock)
             async with serve(sidecar_app) as sidecar_url:
                 async with httpx.AsyncClient(base_url=sidecar_url, timeout=30) as client:
                     yield Sidecar(url=sidecar_url, client=client, mock=mock, bus=sidecar_app.state.bus)
@@ -191,6 +194,8 @@ def make_config(
     api_keys: list[str] | None = None,
     root: bool = False,
     permissions_mode: Literal["passthrough", "deny"] = "passthrough",
+    publish_mode: PublishMode = "full",
+    publish: PublishConfig | None = None,
     patterns: list[str] | None = None,
     cwd: Path | None = None,
     files: FilesConfig | None = None,
@@ -215,6 +220,7 @@ def make_config(
             sessions=SessionsConfig(cwd=str(cwd or Path.cwd())),
             agents=AgentsConfig(patterns=patterns or ["*"]),
             permissions=PermissionsConfig(mode=permissions_mode),
+            publish=publish or PublishConfig(mode=publish_mode),
             compat=CompatConfig(v03=True),
             oc=OcConfig(url=oc_url),
             files=files_config,
@@ -235,12 +241,14 @@ def make_config(
     )
 
 
-async def build_sidecar(cfg: AppConfig) -> Any:
+async def build_sidecar(cfg: AppConfig, *, heartbeat_clock: Callable[[], float] | None = None) -> Any:
     """Build the sidecar app the entrypoint would build."""
     # The mock OpenCode answers with a stable agent list - no settle wait.
     # The agent-list deadline is short: a test that publishes no agent at all
     # must not wait for the production timeout.
-    cards, executors, bus, oc, root_card = await _prepare(cfg, agent_settle=0.02, agent_timeout=2.0)
+    cards, executors, bus, oc, root_card = await _prepare(
+        cfg, agent_settle=0.02, agent_timeout=2.0, heartbeat_clock=heartbeat_clock
+    )
     app = build_app(cfg, cards, executors, bus, oc, root_card=root_card)
     # The tests drive the fatal drain of the bus - the app hands it out.
     app.state.bus = bus
@@ -265,6 +273,7 @@ async def restart_sidecar(cfg: AppConfig, current_app: Any) -> Any:
             api_keys=cfg.secrets.api_keys,
             root=cfg.root,
             permissions_mode=cfg.config.permissions.mode,
+            publish=cfg.config.publish,
             patterns=cfg.config.agents.patterns,
             cwd=Path(cfg.config.sessions.cwd),
             files=cfg.config.files,
@@ -325,6 +334,14 @@ def _status_text(task: dict[str, Any]) -> str:
     """The text of the final status message of a task."""
     parts = (task.get("status") or {}).get("message", {}).get("parts") or []
     return "\n".join(part.get("text", "") for part in parts)
+
+
+def _answer_text(task: dict[str, Any]) -> str:
+    """The text of the answer artifact of a finished task."""
+    artifacts = task.get("artifacts") or []
+    if not artifacts:
+        return ""
+    return "\n".join(part.get("text", "") for part in (artifacts[-1].get("parts") or []) if "text" in part)
 
 
 #: The event kinds of the A2A v1.0 streaming envelope.

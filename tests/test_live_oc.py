@@ -267,8 +267,12 @@ async def test_the_event_stream_carries_the_pinned_names(live: LiveOc) -> None:
     session = await live.create_session()
     events: list[dict[str, Any]] = []
     terminal = asyncio.Event()
-    # A 2.4.x server may deliver only ``session.execution.succeeded`` for a turn.
-    TERMINAL_EVENTS = {"session.idle", "session.execution.succeeded"}
+    # The durable execution terminal is the end of a turn.
+    TERMINAL_EVENTS = {
+        "session.execution.succeeded",
+        "session.execution.failed",
+        "session.execution.interrupted",
+    }
 
     async def _collect(response: httpx.Response) -> None:
         async for line in response.aiter_lines():

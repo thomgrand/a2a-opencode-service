@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Annotated, Any, Literal, NoReturn
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, model_validator
 
 from .persistence import Persistence, build_persistence
 
@@ -160,7 +160,26 @@ class PermissionsConfig(BaseModel):
     mode: Annotated[
         Literal["passthrough", "deny"],
         Field(description="How a tool permission request is answered: `passthrough` asks the client, `deny` rejects it."),
-    ] = "passthrough"
+    ] = "deny"
+
+
+#: The disclosure of progress on the status channel.
+PublishMode = Literal["opaque", "redacted", "full"]
+
+
+class PublishConfig(BaseModel):
+    """What a turn publishes on the artifact and status channels."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Annotated[
+        PublishMode,
+        Field(description="Disclosure of progress on the status channel: opaque | redacted | full."),
+    ] = "redacted"
+    heartbeat_seconds: Annotated[
+        float,
+        Field(ge=0, description="State-only WORKING heartbeat on wire silence, in seconds; 0 disables it."),
+    ] = 20.0
 
 
 class CompatConfig(BaseModel):
@@ -231,6 +250,10 @@ class Config(BaseModel):
     sessions: Annotated[SessionsConfig, Field(description="Where OpenCode runs the sessions.")] = SessionsConfig()
     agents: Annotated[AgentsConfig, Field(description="Which OpenCode agents are published.")] = AgentsConfig()
     permissions: Annotated[PermissionsConfig, Field(description="How tool permissions are handled.")] = PermissionsConfig()
+    publish: Annotated[
+        PublishConfig,
+        Field(description="What the turn publishes on the artifact and status channels."),
+    ] = PublishConfig()
     compat: Annotated[CompatConfig, Field(description="The protocol compatibility switches.")] = CompatConfig()
     oc: Annotated[OcConfig, Field(description="The OpenCode upstream.")] = OcConfig()
     files: Annotated[FilesConfig, Field(description="The inline file parts the sidecar accepts.")] = FilesConfig()
@@ -243,6 +266,16 @@ class Config(BaseModel):
         Field(description="Outbound task push notifications (off by default)."),
     ] = PushConfig()
     card: Annotated[CardConfig, Field(description="Optional A2A agent-card metadata.")] = CardConfig()
+
+    @model_validator(mode="after")
+    def _check_publish_permission_pairing(self) -> "Config":
+        """Refuse a permission passthrough the publish mode would hide."""
+        if self.permissions.mode == "passthrough" and self.publish.mode in ("redacted", "opaque"):
+            raise ValueError(
+                "permissions.mode 'passthrough' is only allowed with publish.mode 'full'; "
+                "redacted/opaque drop the permission ask and deny it server-side"
+            )
+        return self
 
 
 class Secrets(BaseModel):
