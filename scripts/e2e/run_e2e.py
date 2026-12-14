@@ -48,7 +48,7 @@ TCK_REF = "main"
 
 # WARNING — DEFERRED CONFORMANCE REQUIREMENTS (gate exceptions).
 # A TCK test may ONLY be listed here while an OPEN issue in
-# thomgrand/a2a-opencode-dev plans the missing feature. Every entry MUST
+# thomgrand/a2a-opencode-service plans the missing feature. Every entry MUST
 # carry a "# TODO(#N): <what is deferred>" comment linking that issue and
 # MUST be removed the moment the feature lands. A failing test with NO
 # open issue is NOT allowed here — it stays in the gate and fails the

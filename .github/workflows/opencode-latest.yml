@@ -89,7 +89,7 @@ jobs:
       needs.check-version.result == 'success' &&
       needs.unit.result == 'success' &&
       needs.live-free.result == 'success' &&
-      github.repository == 'thomgrand/a2a-opencode' &&
+      github.repository == 'thomgrand/a2a-opencode-service' &&
       github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:

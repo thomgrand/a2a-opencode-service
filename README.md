@@ -1,7 +1,16 @@
 # a2a-opencode
 
 <!-- --8<-- [start:home] -->
-<a href='https://ko-fi.com/R6R71PUJ22' target='_blank'><img height='36' style='border:0px;height:36px;' src='https://storage.ko-fi.com/cdn/kofi6.png?v=6' border='0' alt='Buy Me a Coffee at ko-fi.com' /></a>
+<div align="center">
+
+<a href="https://github.com/thomgrand/a2a-opencode-service/actions/workflows/ci.yml"><img src="https://github.com/thomgrand/a2a-opencode-service/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+<a href="https://github.com/thomgrand/a2a-opencode-service/blob/main/LICENSE"><img src="https://img.shields.io/github/license/thomgrand/a2a-opencode-service" alt="License: Apache 2.0"></a>
+<a href="https://github.com/thomgrand/a2a-opencode-service/blob/main/pyproject.toml"><img src="https://img.shields.io/badge/python-3.15%2B-blue" alt="Python 3.15+"></a>
+<a href="https://opencode.ai"><img src="https://img.shields.io/badge/OpenCode-V2-000000" alt="OpenCode V2"></a>
+<a href="https://a2a-protocol.org/"><img src="https://img.shields.io/badge/A2A-v1.0-blue" alt="A2A v1.0"></a>
+<a href="https://ko-fi.com/tomgee"><img src="https://img.shields.io/badge/Ko--fi-Support%20me-ff5f5f?logo=ko-fi&logoColor=white" alt="Ko-fi"></a>
+
+</div>
 
 An [A2A](https://a2a-protocol.org) sidecar for [OpenCode V2](https://opencode.ai): it publishes the agents of a running OpenCode server over the JSON-RPC binding (with SSE streaming) and the `HTTP+JSON` REST binding, so any A2A client can talk to them. The client never sees OpenCode.
 
@@ -13,8 +22,8 @@ An [A2A](https://a2a-protocol.org) sidecar for [OpenCode V2](https://opencode.ai
 ## Quickstart
 
 ```bash
-git clone https://github.com/thomgrand/a2a-opencode
-cd a2a-opencode
+git clone https://github.com/thomgrand/a2a-opencode-service
+cd a2a-opencode-service
 uv sync
 
 export OC_URL=http://127.0.0.1:4096
@@ -69,7 +78,7 @@ a2a send -a 127.0.0.1:8080 --stream "hello"   # the same turn as a stream
 
 `a2a card get` reads the root card, `a2a send` follows it to the interface of the default agent. Add `--auth "Bearer $KEY"` when bearer keys are configured and `-o json` for machine-readable output. The list of the published agents is not part of the spec - `curl http://127.0.0.1:8080/` answers it.
 
-For clients that stay in Python, [examples/e2e_client.py](https://github.com/thomgrand/a2a-opencode/blob/main/examples/e2e_client.py) does the same round trip with the official SDK.
+For clients that stay in Python, [examples/e2e_client.py](https://github.com/thomgrand/a2a-opencode-service/blob/main/examples/e2e_client.py) does the same round trip with the official SDK.
 
 ## Isolation
 

@@ -1,7 +1,7 @@
 [project]
 site_name = "a2a-opencode"
 site_description = "An A2A sidecar for OpenCode V2"
-repo_url = "https://github.com/thomgrand/a2a-opencode"
+repo_url = "https://github.com/thomgrand/a2a-opencode-service"
 docs_dir = "docs"
 site_dir = "site"
 strict = true
