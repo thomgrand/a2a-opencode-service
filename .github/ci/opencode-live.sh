@@ -41,9 +41,11 @@ while True:
             if response.status == 200:
                 break
     except urllib.error.HTTPError as error:
-        # The server answered - it will not accept this password later either.
-        print(f"OpenCode answered with HTTP {error.code}", file=sys.stderr)
-        sys.exit(1)
+        # Any status but 503 means the server is up and rejecting for good
+        # (e.g. wrong password) - 503 is OpenCode's boot window on Linux.
+        if error.code != 503:
+            print(f"OpenCode answered with HTTP {error.code}", file=sys.stderr)
+            sys.exit(1)
     except (urllib.error.URLError, OSError):
         pass
     if time.monotonic() > deadline:
