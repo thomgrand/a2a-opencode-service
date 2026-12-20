@@ -81,6 +81,9 @@ SSE_REQUIRED_KEYS: frozenset[str] = frozenset({"id", "type", "data"})
 #: Additive event names observed on the unfiltered stream - new, not replacing.
 SSE_ADDITIVE_EVENTS: frozenset[str] = frozenset(
     {
+        # OpenCode v2.0.4 / PR #48901 split catalog.updated into these empty, ephemeral events.
+        "model.updated",
+        "provider.updated",
         "session.inbox.enqueued",
         "session.instructions.updated",
         "session.usage.updated",

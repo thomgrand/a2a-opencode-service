@@ -57,6 +57,12 @@ SERVICE_JSON = Path.home() / ".local" / "state" / "opencode" / "service.json"
 #: How long a live turn may take before the guard gives up.
 TURN_TIMEOUT = 90.0
 
+#: How long to wait for both initial server.connected frames.
+CONNECT_TIMEOUT = 10.0
+
+#: How long to let the unfiltered collector drain after the filtered terminal.
+DRAIN_TIMEOUT = 10.0
+
 #: How far the session clock may drift from the local clock (seconds).
 CLOCK_TOLERANCE = 300.0
 
@@ -265,8 +271,11 @@ async def test_the_permission_list_is_enveloped(live: LiveOc) -> None:
 @pytest.mark.asyncio
 async def test_the_event_stream_carries_the_pinned_names(live: LiveOc) -> None:
     session = await live.create_session()
-    events: list[dict[str, Any]] = []
-    terminal = asyncio.Event()
+    filtered_events: list[dict[str, Any]] = []
+    unfiltered_events: list[dict[str, Any]] = []
+    filtered_connected = asyncio.Event()
+    unfiltered_connected = asyncio.Event()
+    filtered_terminal = asyncio.Event()
     # The durable execution terminal is the end of a turn.
     TERMINAL_EVENTS = {
         "session.execution.succeeded",
@@ -274,14 +283,22 @@ async def test_the_event_stream_carries_the_pinned_names(live: LiveOc) -> None:
         "session.execution.interrupted",
     }
 
-    async def _collect(response: httpx.Response) -> None:
+    async def _collect(
+        response: httpx.Response,
+        events: list[dict[str, Any]],
+        connected: asyncio.Event,
+        terminal: asyncio.Event | None = None,
+    ) -> None:
         async for line in response.aiter_lines():
             if not line.startswith("data:"):
                 continue
             event = json.loads(line[len("data:") :])
             events.append(event)
+            if event["type"] == "server.connected":
+                connected.set()
             if event["type"] in TERMINAL_EVENTS:
-                terminal.set()
+                if terminal is not None:
+                    terminal.set()
                 return
 
     stream_timeout = httpx.Timeout(connect=10, read=None, write=10, pool=10)
@@ -296,33 +313,48 @@ async def test_the_event_stream_carries_the_pinned_names(live: LiveOc) -> None:
     ):
         assert filtered.status_code == 200
         assert unfiltered.status_code == 200
-        collectors = [asyncio.create_task(_collect(filtered)), asyncio.create_task(_collect(unfiltered))]
+        filtered_collector = asyncio.create_task(_collect(filtered, filtered_events, filtered_connected, filtered_terminal))
+        unfiltered_collector = asyncio.create_task(_collect(unfiltered, unfiltered_events, unfiltered_connected))
+        collectors = [filtered_collector, unfiltered_collector]
         try:
-            # Give the server a moment to register the subscriptions.
-            await asyncio.sleep(1)
+            await asyncio.wait_for(
+                asyncio.gather(filtered_connected.wait(), unfiltered_connected.wait()),
+                timeout=CONNECT_TIMEOUT,
+            )
+            assert filtered_events[0]["type"] == "server.connected"
+            assert unfiltered_events[0]["type"] == "server.connected"
             prompt = await live.client.post(
                 f"/api/session/{session['id']}/prompt",
                 json={"text": "ping", "delivery": "queue"},
             )
             assert prompt.status_code == 200
-            # A turn without a terminal event is a drift, not something to swallow.
-            await asyncio.wait_for(terminal.wait(), timeout=TURN_TIMEOUT)
+            # Only the filtered terminal satisfies the required turn progress.
+            await asyncio.wait_for(filtered_terminal.wait(), timeout=TURN_TIMEOUT)
+            try:
+                await asyncio.wait_for(asyncio.shield(unfiltered_collector), timeout=DRAIN_TIMEOUT)
+            except TimeoutError:
+                pass
         finally:
             for collector in collectors:
                 collector.cancel()
             await live.client.post(f"/api/session/{session['id']}/interrupt")
 
-    assert events, "the event stream delivered nothing"
-    assert events[0]["type"] == "server.connected"
-    allowed_types = set(EVENT_TYPES) | SSE_ADDITIVE_EVENTS | {"server.connected"}
-    for event in events:
-        for key in SSE_REQUIRED_KEYS:
-            assert key in event, f"the envelope misses {key}: {event}"
-        assert set(event) <= SSE_ENVELOPE_KEYS | SSE_OPTIONAL_KEYS, sorted(event)
-        assert event["type"] in allowed_types, event["type"]
     # The connect frame carries no timestamp - the other ones do.
-    assert "created" not in events[0]
-    seen = {event["type"] for event in events}
+    for name, stream_events, allowed_types in (
+        ("filtered", filtered_events, set(EVENT_TYPES) | {"server.connected"}),
+        (
+            "unfiltered",
+            unfiltered_events,
+            set(EVENT_TYPES) | SSE_ADDITIVE_EVENTS | {"server.connected"},
+        ),
+    ):
+        for event in stream_events:
+            for key in SSE_REQUIRED_KEYS:
+                assert key in event, f"the {name} envelope misses {key}: {event}"
+            assert set(event) <= SSE_ENVELOPE_KEYS | SSE_OPTIONAL_KEYS, sorted(event)
+            assert event["type"] in allowed_types, event["type"]
+        assert "created" not in stream_events[0]
+    seen = {event["type"] for event in filtered_events}
     missing = REQUIRED_EVENT_NAMES - seen
     assert not missing, f"the turn never delivered {sorted(missing)}"
 
