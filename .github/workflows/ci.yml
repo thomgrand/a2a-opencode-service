@@ -49,6 +49,11 @@ jobs:
 
   e2e-tck:  # docker e2e turns + the A2A conformance TCK (issue #10)
     needs: unit
+    if: >-
+      github.repository == 'thomgrand/a2a-opencode-service' &&
+      github.actor != 'dependabot[bot]' &&
+      (github.event_name == 'push' ||
+      github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
